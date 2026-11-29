@@ -27,8 +27,11 @@ pub fn run(portal_override: Option<String>) -> Result<()> {
     let mut config = manager
         .load_or_default()
         .context("loading persisted configuration")?;
-    if let Some(portal) = portal_override {
-        config.server.portal_url = portal;
+    if let Some(portal) = portal_override
+        && portal != config.server.portal_url
+    {
+        // A self-hosted Memory's credential is not for probing other addresses.
+        config.retarget(portal, None);
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -160,6 +163,14 @@ async fn report(config: &AppConfig) -> Result<()> {
             println!("signed in  : {who} (token expires {expiry})");
         }
         None => println!("signed in  : ✗ not signed in (browser login not completed)"),
+    }
+    if crate::server_ingest::sign_in_expired(config, chrono::Utc::now()) {
+        println!(
+            "uploads    : ✗ the sign-in expired; Memory refuses uploads until you sign in again"
+        );
+    }
+    if let Some(resource) = &config.server.self_hosted_resource {
+        println!("memory     : self-hosted ({resource})");
     }
 
     println!("\nLive probe");

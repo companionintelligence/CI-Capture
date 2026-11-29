@@ -232,6 +232,27 @@ pub fn is_configured(config: &AppConfig) -> bool {
         .is_some_and(|token| !token.trim().is_empty())
 }
 
+/// Whether uploads go out with a Portal id_token that has expired, so Memory
+/// refuses every one until the person signs in again. The Portal's refresh grant
+/// returns no new id_token, so only an install holding an API key outlives it.
+pub fn sign_in_expired(config: &AppConfig, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(session) = &config.oidc_session else {
+        return false;
+    };
+    let Some(token) = config.server.applet_auth_token.as_deref() else {
+        return false;
+    };
+    if session.id_token.as_deref() != Some(token) {
+        return false;
+    }
+    crate::oidc::decode_id_claims(token)
+        .ok()
+        .and_then(|claims| claims.exp)
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .or(session.expires_at)
+        .is_some_and(|expires| expires <= now)
+}
+
 /// Upload a captured screenshot to the server via `POST /files/upload`.
 ///
 /// `inventory` toggles CI-Server's inventory pipeline (`inventoryCapture`).
@@ -856,6 +877,35 @@ mod tests {
             markdown: markdown.map(|s| s.to_string()),
             ..FileEventContent::default()
         }
+    }
+
+    /// An id_token bearer past its expiry means every upload is refused; an
+    /// API key, or a token still in date, does not.
+    #[test]
+    fn an_expired_id_token_bearer_reads_as_sign_in_expired() {
+        let now = chrono::Utc::now();
+        let token = |exp: i64| crate::mock_http::jwt(serde_json::json!({ "exp": exp }));
+        let config = |bearer: &str, id_token: &str| {
+            let mut config = AppConfig::default();
+            config.server.applet_auth_token = Some(bearer.to_string());
+            config.oidc_session = Some(crate::config::OidcSession {
+                id_token: Some(id_token.to_string()),
+                ..Default::default()
+            });
+            config
+        };
+
+        let old = token(now.timestamp() - 60);
+        assert!(sign_in_expired(&config(&old, &old), now));
+        let fresh = token(now.timestamp() + 3600);
+        assert!(!sign_in_expired(&config(&fresh, &fresh), now));
+        // Uploads ride on a key: the session's expiry doesn't matter.
+        assert!(!sign_in_expired(&config(&"a".repeat(64), &old), now));
+        // No session at all (a pasted key), or no credential yet.
+        let mut signed_out = config(&old, &old);
+        signed_out.oidc_session = None;
+        assert!(!sign_in_expired(&signed_out, now));
+        assert!(!sign_in_expired(&AppConfig::default(), now));
     }
 
     /// The exact filename shape `WorkerState::capture_once` (worker.rs)

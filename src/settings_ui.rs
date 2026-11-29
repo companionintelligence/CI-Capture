@@ -65,6 +65,33 @@ fn catalogue_has(key: &str) -> bool {
     !(*text == *key || *text == prefixed)
 }
 
+/// A self-hosted Memory's credential goes to that Memory only, and nothing
+/// else's goes to it, however the address in this window came to differ.
+///
+/// `updated` is what Save would write, `base` what the form was filled from and
+/// `live` what is on disk now (a sign-in or the tray may have changed it since).
+/// Hub and typed addresses behave as before.
+fn keep_credential_with_its_server(updated: &mut AppConfig, base: &AppConfig, live: &AppConfig) {
+    if base.server.self_hosted_resource.is_none() && live.server.self_hosted_resource.is_none() {
+        return;
+    }
+    if updated.server.portal_url == live.server.portal_url {
+        updated.server.self_hosted_resource = live.server.self_hosted_resource.clone();
+        // A credential not edited here is whatever disk holds now.
+        if updated.server.applet_auth_token == base.server.applet_auth_token {
+            updated.server.applet_auth_token = live.server.applet_auth_token.clone();
+        }
+        return;
+    }
+    // Moving elsewhere: only a credential typed here goes along.
+    let token = updated.server.applet_auth_token.clone();
+    if token == live.server.applet_auth_token || token == base.server.applet_auth_token {
+        updated.server.applet_auth_token = None;
+    }
+    updated.server.self_hosted_resource = None;
+    updated.identity.device_id = None;
+}
+
 /// Guided Connection-tab phase (Portal-first).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnectPhase {
@@ -455,10 +482,16 @@ impl SettingsApp {
 
     fn memory_looks_disconnected(&self) -> bool {
         !matches!(self.connect_phase(), ConnectPhase::Connected)
+            || self.sign_in_expired()
             || matches!(
                 self.tests.get(&SettingsTab::Connection),
                 Some(TestState::Err(_))
             )
+    }
+
+    /// Uploads are refused until the person signs in again.
+    fn sign_in_expired(&self) -> bool {
+        crate::server_ingest::sign_in_expired(&self.base_config.lock(), chrono::Utc::now())
     }
 
     fn should_show_backlog_warning(&self) -> bool {
@@ -508,7 +541,9 @@ impl SettingsApp {
             AuthMode::ApiKey => (!auth_token.is_empty()).then(|| auth_token.to_string()),
             // OIDC mode: preserve the id_token bearer managed by login/refresh
             // instead of wiping it on an unrelated settings save.
-            AuthMode::Oidc => live.and_then(|l| l.server.applet_auth_token),
+            AuthMode::Oidc => live
+                .as_ref()
+                .and_then(|l| l.server.applet_auth_token.clone()),
         };
         c.oidc.issuer = self.form.oidc_issuer.trim().to_string();
         c.oidc.client_id = self.form.oidc_client_id.trim().to_string();
@@ -544,6 +579,8 @@ impl SettingsApp {
         if let Ok(uid) = Uuid::parse_str(self.form.user_id.trim()) {
             c.identity.user_id = Some(uid);
         }
+        let base = self.base_config.lock().clone();
+        keep_credential_with_its_server(&mut c, &base, live.as_ref().unwrap_or(&base));
         c
     }
 
@@ -582,12 +619,17 @@ impl SettingsApp {
                     } else {
                         self.memory_status = None;
                         let prior = self.form.bound_device_slug.clone();
+                        let bound = self.base_config.lock().server.self_hosted_resource.clone();
                         match portal_apps::select_memory(
                             &candidates,
                             Some(prior.as_str()).filter(|s| !s.is_empty()),
+                            bound.as_deref(),
                         ) {
+                            // A self-hosted one waits for the person's click: it
+                            // opens the browser.
                             portal_apps::MemorySelection::Chosen(core)
-                                if self.form.portal_url.trim().is_empty()
+                                if !core.is_self_hosted()
+                                    && self.form.portal_url.trim().is_empty()
                                     && !self.switching_memory =>
                             {
                                 self.memory_choices = candidates;
@@ -657,6 +699,19 @@ impl SettingsApp {
     }
 
     fn start_portal_login(&mut self, ctx: &egui::Context) {
+        self.spawn_sign_in(ctx, crate::login_with_portal);
+    }
+
+    /// Sign in addressed to a self-hosted Memory, then connect to it.
+    fn connect_self_hosted(&mut self, choice: PortalApp, ctx: &egui::Context) {
+        self.spawn_sign_in(ctx, move || crate::connect_self_hosted(&choice));
+    }
+
+    fn spawn_sign_in(
+        &mut self,
+        ctx: &egui::Context,
+        sign_in: impl FnOnce() -> Result<String> + Send + 'static,
+    ) {
         if self.login_busy {
             return;
         }
@@ -676,7 +731,7 @@ impl SettingsApp {
         let tx = self.login_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = crate::login_with_portal().map_err(|e| format!("{e:#}"));
+            let result = sign_in().map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -731,6 +786,7 @@ impl SettingsApp {
         config.server.applet_auth_token = None;
         config.identity.user_id = None;
         config.identity.device_id = None;
+        config.server.self_hosted_resource = None;
         if config.server.url_source == crate::config::ServerUrlSource::Discovered {
             config.server.portal_url.clear();
             config.server.bound_device_slug = None;
@@ -753,6 +809,10 @@ impl SettingsApp {
     }
 
     fn apply_memory_choice(&mut self, choice: &PortalApp, ctx: &egui::Context) {
+        if choice.is_self_hosted() {
+            self.connect_self_hosted(choice.clone(), ctx);
+            return;
+        }
         let mut config = match self.manager.load_or_default() {
             Ok(c) => c,
             Err(err) => {
@@ -763,6 +823,9 @@ impl SettingsApp {
                 return;
             }
         };
+        // Leaving a self-hosted Memory drops its credential, so a Hub Memory
+        // needs a fresh sign-in.
+        let leaving_self_hosted = config.server.self_hosted_resource.is_some();
         portal_apps::apply_discovered_memory(&mut config, choice);
         if let Err(err) = self.manager.save(&config) {
             self.error = Some(
@@ -773,7 +836,11 @@ impl SettingsApp {
         *self.base_config.lock() = config.clone();
         self.form = SettingsFormState::from(&config);
         self.switching_memory = false;
-        self.run_test(SettingsTab::Connection, ctx);
+        if leaving_self_hosted {
+            self.start_portal_login(ctx);
+        } else {
+            self.run_test(SettingsTab::Connection, ctx);
+        }
     }
 
     fn signed_in_oidc(&self) -> bool {
@@ -851,7 +918,13 @@ impl SettingsApp {
         let device_pending = signed_in_oidc && base.identity.device_id.is_none() && has_url;
         drop(base);
 
-        let (title, detail, color) = if has_url && has_token && device_pending {
+        let (title, detail, color) = if self.sign_in_expired() {
+            (
+                rust_i18n::t!("settings.status.sign_in_expired.title"),
+                rust_i18n::t!("settings.status.sign_in_expired.detail"),
+                theme::AMBER(),
+            )
+        } else if has_url && has_token && device_pending {
             (
                 rust_i18n::t!("settings.status.device_pending.title"),
                 rust_i18n::t!("settings.status.device_pending.detail"),
@@ -1369,7 +1442,12 @@ fn render_connection_tab(ui: &mut egui::Ui, app: &mut SettingsApp, ctx: &egui::C
         ),
         ConnectPhase::ChooseMemory => (
             rust_i18n::t!("settings.status.choose_memory.title").to_string(),
-            rust_i18n::t!("settings.status.choose_memory.detail").to_string(),
+            // "Your account has several" would be wrong for a lone self-hosted one.
+            if app.memory_choices.iter().any(PortalApp::is_self_hosted) {
+                rust_i18n::t!("settings.status.choose_memory.detail.self_hosted").to_string()
+            } else {
+                rust_i18n::t!("settings.status.choose_memory.detail").to_string()
+            },
             theme::AMBER(),
         ),
         ConnectPhase::NeedsMemory => (
@@ -1475,15 +1553,23 @@ fn render_connection_tab(ui: &mut egui::Ui, app: &mut SettingsApp, ctx: &egui::C
                 }
             } else {
                 let choices = app.memory_choices.clone();
+                let bound = app.base_config.lock().server.self_hosted_resource.clone();
                 for choice in &choices {
                     let label = choice
                         .device_name
                         .clone()
                         .or_else(|| choice.device_slug.clone())
                         .unwrap_or_else(|| choice.url.clone());
-                    let selected = app.form.bound_device_slug.as_str()
-                        == choice.device_slug.as_deref().unwrap_or("")
-                        || (!app.form.portal_url.is_empty() && app.form.portal_url == choice.url);
+                    let selected = match choice.resource() {
+                        Some(resource) => bound.as_deref() == Some(resource),
+                        None => {
+                            bound.is_none()
+                                && (app.form.bound_device_slug.as_str()
+                                    == choice.device_slug.as_deref().unwrap_or("")
+                                    || (!app.form.portal_url.is_empty()
+                                        && app.form.portal_url == choice.url))
+                        }
+                    };
                     ui.add_space(4.0);
                     theme::card(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1505,6 +1591,18 @@ fn render_connection_tab(ui: &mut egui::Ui, app: &mut SettingsApp, ctx: &egui::C
                                         .color(theme::TEXT()),
                                 );
                                 theme::mono_label(ui, &choice.url, theme::MUTED());
+                                if choice.is_self_hosted() {
+                                    theme::caption(
+                                        ui,
+                                        &if choice.is_this_computer() {
+                                            rust_i18n::t!(
+                                                "settings.connection.self_hosted.this_computer"
+                                            )
+                                        } else {
+                                            rust_i18n::t!("settings.connection.self_hosted")
+                                        },
+                                    );
+                                }
                             });
                         });
                         ui.add_space(8.0);
@@ -1540,6 +1638,17 @@ fn render_connection_tab(ui: &mut egui::Ui, app: &mut SettingsApp, ctx: &egui::C
             }
         }
         ConnectPhase::Connected => {
+            // Also after the address changed and dropped a self-hosted credential.
+            let signed_in_without_credential = app.signed_in_oidc()
+                && !crate::server_ingest::is_configured(&app.base_config.lock());
+            if app.sign_in_expired() || signed_in_without_credential {
+                if theme::primary_button(ui, &rust_i18n::t!("settings.connection.sign_in_again"))
+                    .clicked()
+                {
+                    app.start_portal_login(ctx);
+                }
+                ui.add_space(12.0);
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let testing = matches!(
@@ -2578,11 +2687,64 @@ fn render_postgres_tab(ui: &mut egui::Ui, form: &mut SettingsFormState) -> bool 
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthMode, SettingsFormState, catalogue_has, knowledge_lane_available, os_key, os_variant,
-        sidebar_lane_colors,
+        AuthMode, SettingsFormState, catalogue_has, keep_credential_with_its_server,
+        knowledge_lane_available, os_key, os_variant, sidebar_lane_colors,
     };
     use crate::config::{AppConfig, OidcSession};
     use crate::server_common::normalize_server_url;
+
+    fn on(url: &str, resource: Option<&str>, token: &str) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.server.portal_url = url.into();
+        config.server.self_hosted_resource = resource.map(Into::into);
+        config.server.applet_auth_token = Some(token.into());
+        config
+    }
+
+    #[test]
+    fn a_typed_address_never_takes_a_self_hosted_credential_along() {
+        let bound = on(
+            "https://mem.example.com/",
+            Some("urn:ci:device:sh-1"),
+            "key",
+        );
+
+        // Typed another address: the key stays behind.
+        let mut updated = bound.clone();
+        updated.server.portal_url = "https://other.example.com/".into();
+        keep_credential_with_its_server(&mut updated, &bound, &bound);
+        assert_eq!(updated.server.applet_auth_token, None);
+        assert_eq!(updated.server.self_hosted_resource, None);
+
+        // …unless a different credential was typed for it.
+        let mut updated = on("https://other.example.com/", None, "typed-key");
+        keep_credential_with_its_server(&mut updated, &bound, &bound);
+        assert_eq!(
+            updated.server.applet_auth_token.as_deref(),
+            Some("typed-key")
+        );
+
+        // The tray connected to it while this window showed the Hub: saving the
+        // window must not send the new key to the Hub.
+        let hub = on("https://hub.example.com/", None, "hub-key");
+        let mut updated = on("https://hub.example.com/", None, "key");
+        keep_credential_with_its_server(&mut updated, &hub, &bound);
+        assert_eq!(updated.server.applet_auth_token, None);
+
+        // Unchanged address: everything stays, as it is on disk.
+        let mut updated = bound.clone();
+        keep_credential_with_its_server(&mut updated, &bound, &bound);
+        assert_eq!(updated.server.applet_auth_token.as_deref(), Some("key"));
+        assert_eq!(
+            updated.server.self_hosted_resource,
+            bound.server.self_hosted_resource
+        );
+
+        // Hub installs are untouched.
+        let mut updated = on("https://b.example.com/", None, "hub-key");
+        keep_credential_with_its_server(&mut updated, &hub, &hub);
+        assert_eq!(updated.server.applet_auth_token.as_deref(), Some("hub-key"));
+    }
 
     /// The sidebar draws one dot per lane and prints "N lanes" beside them;
     /// the number comes from the catalogue and the dots from code, so this is

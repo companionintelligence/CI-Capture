@@ -315,7 +315,10 @@ impl OnboardingApp {
             if !url.is_empty() && url != c.server.portal_url {
                 c.server.url_source = crate::config::ServerUrlSource::Manual;
             }
-            c.server.portal_url = url;
+            if url != c.server.portal_url {
+                // A self-hosted Memory's credential never follows the address.
+                c.retarget(url, None);
+            }
             c.oidc.issuer = issuer;
         });
         true
@@ -366,7 +369,9 @@ impl OnboardingApp {
         // Choosing an API key means API-key auth: store the key and clear any
         // stale OIDC session so the refresh loop doesn't fight it.
         self.persist_merged(|c| {
-            c.server.portal_url = url;
+            if url != c.server.portal_url {
+                c.retarget(url, None);
+            }
             c.server.applet_auth_token = Some(key);
             c.oidc_session = None;
         });

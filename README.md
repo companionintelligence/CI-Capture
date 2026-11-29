@@ -287,7 +287,17 @@ A background task keeps OIDC sessions alive: it **refreshes the `id_token`**
 with the stored `refresh_token` before it expires (honouring rotation) and
 retries device registration if CI‑Server was unreachable at sign-in —
 persisting both to `config.json` and pushing them to the capture worker live.
-API-key installs are unaffected.
+API-key installs are unaffected. When uploads still ride on an `id_token` that
+has expired (the Portal's refresh grant issues no new one), the tray and
+Settings say **Sign in again**.
+
+**Self-hosted Memory.** A Companion Memory you run yourself (not through a Hub)
+can be added to your Companion account from its own settings. It then appears
+under **Settings → Connection**, but is never picked for you. Choosing it opens
+the browser again to sign in for that address only; Capture then uploads with a
+capture-only API key that Memory issues, and sends that key nowhere else
+(`server.self_hosted_resource` records the choice). It must be `https`, or
+loopback `http`.
 
 > **Auth setup:** `server.portal_url` and `oidc.issuer` are intentionally
 > separate. Point `server.portal_url` at the CI-Server that receives captures.

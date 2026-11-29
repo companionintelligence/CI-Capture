@@ -475,10 +475,28 @@ pub struct OidcSession {
     pub id_token: Option<String>,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
+    #[serde(default, deserialize_with = "optional_timestamp")]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub subject: Option<String>,
     pub email: Option<String>,
     pub name: Option<String>,
+}
+
+/// A timestamp where `""` means none, as `null` does. Refusing it stopped the
+/// app at startup ("parsing config: premature end of input") with no window
+/// left to repair the file from.
+fn optional_timestamp<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        Some(raw) if !raw.trim().is_empty() => {
+            raw.parse().map(Some).map_err(serde::de::Error::custom)
+        }
+        _ => Ok(None),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -502,6 +520,12 @@ pub struct ServerConfig {
     /// Display name for [`Self::bound_device_slug`] (tray / Settings).
     #[serde(default)]
     pub bound_device_name: Option<String>,
+    /// Set when [`Self::portal_url`] is a self-hosted Memory the person chose:
+    /// its `urn:ci:device:<id>`. Sign-in then asks for an id_token addressed to
+    /// it, and `applet_auth_token` (a capture key it minted, or that id_token)
+    /// goes to that address only. See [`AppConfig::retarget`].
+    #[serde(default)]
+    pub self_hosted_resource: Option<String>,
 }
 
 /// Provenance of [`ServerConfig::portal_url`].
@@ -525,7 +549,28 @@ impl Default for ServerConfig {
             url_source: ServerUrlSource::Manual,
             bound_device_slug: None,
             bound_device_name: None,
+            self_hosted_resource: None,
         }
+    }
+}
+
+impl AppConfig {
+    /// Point ingest at `url`, a self-hosted Memory when `self_hosted_resource`
+    /// is set.
+    ///
+    /// A self-hosted Memory's credential must never go anywhere else, and one
+    /// issued for another server must never go to it, so a move to or from one
+    /// drops the credential and the device registration made with it. Moves
+    /// between other servers keep both, as before.
+    pub fn retarget(&mut self, url: String, self_hosted_resource: Option<String>) {
+        let moved = url != self.server.portal_url
+            || self_hosted_resource != self.server.self_hosted_resource;
+        if moved && (self_hosted_resource.is_some() || self.server.self_hosted_resource.is_some()) {
+            self.server.applet_auth_token = None;
+            self.identity.device_id = None;
+        }
+        self.server.portal_url = url;
+        self.server.self_hosted_resource = self_hosted_resource;
     }
 }
 
@@ -539,6 +584,13 @@ impl ConfigManager {
         Ok(Self {
             path: dir.join("config.json"),
         })
+    }
+
+    /// A manager over a scratch file, so a test never reads or writes this
+    /// machine's own `config.json`.
+    #[cfg(test)]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path }
     }
 
     pub fn path(&self) -> &Path {
@@ -740,6 +792,86 @@ mod rebrand_tests {
         // A restored config.json without this field must not silently gain
         // a new login item — see `AutostartConfig`'s doc comment.
         assert!(!cfg.autostart.enabled);
+    }
+
+    /// Seen on a real install: `"expires_at": ""` stopped startup with
+    /// "parsing config: premature end of input".
+    #[test]
+    fn an_empty_expires_at_loads_as_none() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{ "oidc_session": { "expires_at": "" } }"#).unwrap();
+
+        let cfg = ConfigManager::at(path)
+            .load_or_default()
+            .expect("an empty timestamp must not stop startup");
+        assert_eq!(cfg.oidc_session.expect("session kept").expires_at, None);
+
+        // `null` and a real timestamp read as they always did.
+        let session: OidcSession = serde_json::from_str(r#"{ "expires_at": null }"#).unwrap();
+        assert_eq!(session.expires_at, None);
+        let session: OidcSession =
+            serde_json::from_str(r#"{ "expires_at": "2026-11-29T12:00:00Z" }"#).unwrap();
+        assert_eq!(
+            session.expires_at.map(|t| t.timestamp()),
+            Some(1_795_953_600)
+        );
+        assert!(serde_json::from_str::<OidcSession>(r#"{ "expires_at": "soon" }"#).is_err());
+    }
+
+    #[test]
+    fn a_self_hosted_credential_never_follows_the_address_elsewhere() {
+        let bound = || {
+            let mut cfg = AppConfig::default();
+            cfg.server.portal_url = "https://mem.example.com/".into();
+            cfg.server.self_hosted_resource = Some("urn:ci:device:sh-1".into());
+            cfg.server.applet_auth_token = Some("self-hosted-key".into());
+            cfg.identity.device_id = Some(Uuid::new_v4());
+            cfg
+        };
+
+        // Staying put keeps everything.
+        let mut cfg = bound();
+        cfg.retarget(
+            "https://mem.example.com/".into(),
+            Some("urn:ci:device:sh-1".into()),
+        );
+        assert_eq!(
+            cfg.server.applet_auth_token.as_deref(),
+            Some("self-hosted-key")
+        );
+        assert!(cfg.identity.device_id.is_some());
+
+        // Leaving it, in any direction, drops its credential.
+        for (url, resource) in [
+            ("https://hub.example.com/", None),
+            ("", None),
+            ("https://other.example.com/", Some("urn:ci:device:sh-2")),
+            ("https://mem.example.com/", None),
+        ] {
+            let mut cfg = bound();
+            cfg.retarget(url.into(), resource.map(str::to_string));
+            assert_eq!(cfg.server.applet_auth_token, None, "{url} {resource:?}");
+            assert_eq!(cfg.identity.device_id, None, "{url} {resource:?}");
+            assert_eq!(cfg.server.portal_url, url);
+        }
+
+        // Nothing issued elsewhere reaches a self-hosted Memory either.
+        let mut cfg = AppConfig::default();
+        cfg.server.portal_url = "https://hub.example.com/".into();
+        cfg.server.applet_auth_token = Some("hub-key".into());
+        cfg.retarget(
+            "https://mem.example.com/".into(),
+            Some("urn:ci:device:sh-1".into()),
+        );
+        assert_eq!(cfg.server.applet_auth_token, None);
+
+        // Between other servers, as before.
+        let mut cfg = AppConfig::default();
+        cfg.server.portal_url = "https://a.example.com/".into();
+        cfg.server.applet_auth_token = Some("hub-key".into());
+        cfg.retarget("https://b.example.com/".into(), None);
+        assert_eq!(cfg.server.applet_auth_token.as_deref(), Some("hub-key"));
     }
 
     /// Retiring the minio/postgres sections must not brick existing installs.

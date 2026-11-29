@@ -16,6 +16,10 @@
 //! `PUBLIC_CLIENTS`. Every other authenticated call this app makes goes to
 //! CI-Server and uses the `id_token`. Swapping them yields a 401 that looks
 //! exactly like a sign-in problem.
+//!
+//! Discovery also asks for the Memories the person registered themselves
+//! (`include=self-hosted`). Those are never picked for them; see
+//! [`select_memory`] and [`crate::self_hosted`].
 
 use std::time::Duration;
 
@@ -23,13 +27,16 @@ use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 
 use crate::config::{AppConfig, ServerUrlSource};
-use crate::server_common::normalize_server_url;
+use crate::server_common::{normalize_server_url, self_hosted_origin};
 
 /// The marketplace slug for Companion Memory (CI-Server).
 pub const MEMORY_APP_SLUG: &str = "ci-memory";
 
 /// Discovery is a convenience, never a gate on sign-in — keep it short.
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What `resource` values look like: `urn:ci:device:<device id>`.
+const RESOURCE_PREFIX: &str = "urn:ci:device:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortalApp {
@@ -39,6 +46,32 @@ pub struct PortalApp {
     /// Stable Hub device key from Portal (`deviceSlug`). Prefer this over
     /// `device_name` when remembering which Memory this install chose.
     pub device_slug: Option<String>,
+    /// Set for a Memory the person registered themselves.
+    pub self_hosted: Option<SelfHosted>,
+}
+
+/// A self-hosted Memory's extra fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfHosted {
+    /// `urn:ci:device:<id>`, named at the code exchange so the id_token is
+    /// addressed to this Memory.
+    pub resource: String,
+}
+
+impl PortalApp {
+    pub fn is_self_hosted(&self) -> bool {
+        self.self_hosted.is_some()
+    }
+
+    pub fn resource(&self) -> Option<&str> {
+        self.self_hosted.as_ref().map(|s| s.resource.as_str())
+    }
+
+    /// A loopback address: reachable only on the computer it was added from.
+    pub fn is_this_computer(&self) -> bool {
+        Url::parse(&self.url)
+            .is_ok_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +90,42 @@ struct RawApp {
     device_name: Option<String>,
     #[serde(default, rename = "deviceSlug")]
     device_slug: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+/// Portal's rows as candidates. A self-hosted row is kept only when its sign-in
+/// can be addressed (a `resource`) and its address passes Portal's own rules.
+fn parse_apps(body: AppsResponse, portal_url: &str) -> Vec<PortalApp> {
+    body.apps
+        .into_iter()
+        .filter_map(|a| {
+            let (url, self_hosted) = if a.source.as_deref() == Some("self-hosted") {
+                let resource = a.resource.filter(|r| {
+                    r.strip_prefix(RESOURCE_PREFIX)
+                        .is_some_and(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+                });
+                let (Some(url), Some(resource)) =
+                    (self_hosted_origin(&a.url, portal_url), resource)
+                else {
+                    log::warn!("ignoring a self-hosted Memory entry that breaks Portal's rules");
+                    return None;
+                };
+                (url, Some(SelfHosted { resource }))
+            } else {
+                (a.url, None)
+            };
+            Some(PortalApp {
+                slug: a.slug,
+                url,
+                device_name: a.device_name,
+                device_slug: a.device_slug.filter(|s| !s.trim().is_empty()),
+                self_hosted,
+            })
+        })
+        .collect()
 }
 
 /// Outcome of a discovery attempt.
@@ -81,9 +150,10 @@ pub enum Discovery {
 /// How to apply discovery results to this Capture install's Memory choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemorySelection {
-    /// Exactly one candidate, or a prior `bound_device_slug` still in the list.
+    /// Exactly one Hub Memory, or a prior choice still in the list.
     Chosen(PortalApp),
-    /// Several Memories and no prior bind — UI must ask.
+    /// Several Memories and no prior bind, or a self-hosted one the person has
+    /// not chosen — UI must ask.
     NeedsChoice(Vec<PortalApp>),
     /// Portal returned no usable Memory apps.
     None,
@@ -97,7 +167,9 @@ pub fn me_apps_url(portal_url: &str, slug: &str) -> Result<Url, String> {
     }
     let mut url = Url::parse(&format!("{base}/api/users/me/apps"))
         .map_err(|e| format!("invalid portal URL: {e}"))?;
-    url.query_pairs_mut().append_pair("slug", slug);
+    url.query_pairs_mut()
+        .append_pair("slug", slug)
+        .append_pair("include", "self-hosted");
     Ok(url)
 }
 
@@ -132,17 +204,7 @@ pub async fn fetch_portal_apps(portal_url: &str, access_token: &str, slug: &str)
     }
 
     match response.json::<AppsResponse>().await {
-        Ok(body) => Discovery::Ok(
-            body.apps
-                .into_iter()
-                .map(|a| PortalApp {
-                    slug: a.slug,
-                    url: a.url,
-                    device_name: a.device_name,
-                    device_slug: a.device_slug.filter(|s| !s.trim().is_empty()),
-                })
-                .collect(),
-        ),
+        Ok(body) => Discovery::Ok(parse_apps(body, portal_url)),
         Err(e) => Discovery::Error(format!("unreadable response: {e}")),
     }
 }
@@ -173,19 +235,17 @@ pub fn memory_candidates(apps: &[PortalApp]) -> Vec<PortalApp> {
             continue;
         }
         seen.push(url.clone());
-        out.push(PortalApp {
-            slug: app.slug.clone(),
-            url,
-            device_name: app.device_name.clone(),
-            device_slug: app.device_slug.clone(),
-        });
+        out.push(PortalApp { url, ..app.clone() });
     }
     out
 }
 
 /// Apply a Portal-discovered Memory choice to config (URL + device bind).
+///
+/// A self-hosted choice is only applied after a sign-in addressed to it
+/// ([`crate::self_hosted`]), which then sets its credential.
 pub fn apply_discovered_memory(config: &mut AppConfig, core: &PortalApp) {
-    config.server.portal_url = core.url.clone();
+    config.retarget(core.url.clone(), core.resource().map(str::to_string));
     config.server.url_source = ServerUrlSource::Discovered;
     config.server.bound_device_slug = core.device_slug.clone();
     config.server.bound_device_name = core.device_name.clone();
@@ -194,20 +254,36 @@ pub fn apply_discovered_memory(config: &mut AppConfig, core: &PortalApp) {
 /// Pick a Memory for this install from discovery candidates.
 ///
 /// `prior_device_slug` is this Capture install's remembered Hub device (not a
-/// CI-Server device id). When several Memories exist and there is no prior
-/// choice, returns [`MemorySelection::NeedsChoice`].
-pub fn select_memory(candidates: &[PortalApp], prior_device_slug: Option<&str>) -> MemorySelection {
-    match candidates {
-        [] => MemorySelection::None,
-        [only] => MemorySelection::Chosen(only.clone()),
-        many => {
-            if let Some(slug) = prior_device_slug.map(str::trim).filter(|s| !s.is_empty())
-                && let Some(match_) = many.iter().find(|c| c.device_slug.as_deref() == Some(slug))
-            {
-                return MemorySelection::Chosen(match_.clone());
-            }
-            MemorySelection::NeedsChoice(many.to_vec())
-        }
+/// CI-Server device id); `bound_resource` the self-hosted Memory the person
+/// chose before. When several Memories exist and there is no prior choice,
+/// returns [`MemorySelection::NeedsChoice`].
+///
+/// A self-hosted Memory is never picked for the person, not even as the only
+/// candidate. Once they chose one, it alone stands for that choice: when Portal
+/// stops listing it they are asked again, not moved elsewhere.
+pub fn select_memory(
+    candidates: &[PortalApp],
+    prior_device_slug: Option<&str>,
+    bound_resource: Option<&str>,
+) -> MemorySelection {
+    if candidates.is_empty() {
+        return MemorySelection::None;
+    }
+    let chosen = match (bound_resource, candidates) {
+        (Some(resource), _) => candidates.iter().find(|c| c.resource() == Some(resource)),
+        (None, [only]) if !only.is_self_hosted() => Some(only),
+        (None, _) => prior_device_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|slug| {
+                candidates
+                    .iter()
+                    .find(|c| !c.is_self_hosted() && c.device_slug.as_deref() == Some(slug))
+            }),
+    };
+    match chosen {
+        Some(app) => MemorySelection::Chosen(app.clone()),
+        None => MemorySelection::NeedsChoice(candidates.to_vec()),
     }
 }
 
@@ -221,6 +297,16 @@ mod tests {
             url: url.into(),
             device_name: device.map(Into::into),
             device_slug: device_slug.map(Into::into),
+            self_hosted: None,
+        }
+    }
+
+    fn self_hosted(url: &str, device_slug: &str, resource: &str) -> PortalApp {
+        PortalApp {
+            self_hosted: Some(SelfHosted {
+                resource: resource.into(),
+            }),
+            ..app("ci-memory", url, Some("Mine"), Some(device_slug))
         }
     }
 
@@ -229,13 +315,112 @@ mod tests {
         let url = me_apps_url("https://hub.ci.computer", MEMORY_APP_SLUG).unwrap();
         assert_eq!(
             url.as_str(),
-            "https://hub.ci.computer/api/users/me/apps?slug=ci-memory"
+            "https://hub.ci.computer/api/users/me/apps?slug=ci-memory&include=self-hosted"
         );
         // A trailing slash on the configured portal must not double up.
         let url = me_apps_url("https://hub.ci.computer/", MEMORY_APP_SLUG).unwrap();
         assert_eq!(
             url.as_str(),
-            "https://hub.ci.computer/api/users/me/apps?slug=ci-memory"
+            "https://hub.ci.computer/api/users/me/apps?slug=ci-memory&include=self-hosted"
+        );
+    }
+
+    #[test]
+    fn self_hosted_rows_are_checked_and_hub_rows_are_unchanged() {
+        let entry = |url: &str, resource: &str| {
+            serde_json::json!({
+                "slug": "ci-memory", "url": url, "deviceName": "Mine", "deviceSlug": "mine",
+                "resource": resource, "source": "self-hosted", "scope": "network"
+            })
+        };
+        let body: AppsResponse = serde_json::from_value(serde_json::json!({ "apps": [
+            // A Hub row carries a resource too; it stays a Hub row, address untouched.
+            { "slug": "ci-memory", "url": "http://core-1:8642", "deviceSlug": "core",
+              "resource": "urn:ci:device:core-1" },
+            entry("https://mem.example.com", "urn:ci:device:sh-1"),
+            entry("http://127.0.0.1:62345", "urn:ci:device:sh-2"),
+            entry("http://mem.example.com", "urn:ci:device:sh-3"),
+            entry("https://10.0.0.4", "urn:ci:device:sh-4"),
+            entry("https://mem.example.com/feed", "urn:ci:device:sh-5"),
+            entry("https://hub.ci.computer", "urn:ci:device:sh-6"),
+            entry("https://ok.example.com", "sh-7"),
+            entry("https://ok.example.com", "urn:ci:device:"),
+        ]}))
+        .unwrap();
+
+        let apps = parse_apps(body, "https://hub.ci.computer");
+        let urls: Vec<_> = apps.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "http://core-1:8642",
+                "https://mem.example.com/",
+                "http://127.0.0.1:62345/"
+            ]
+        );
+        assert!(!apps[0].is_self_hosted());
+        assert_eq!(apps[1].resource(), Some("urn:ci:device:sh-1"));
+        assert!(!apps[1].is_this_computer());
+        assert!(apps[2].is_this_computer());
+        assert_eq!(memory_candidates(&apps).len(), 3);
+    }
+
+    #[test]
+    fn a_self_hosted_memory_is_never_picked_for_the_person() {
+        let mine = self_hosted("https://mem.example.com/", "core", "urn:ci:device:sh-1");
+        let hub = app(
+            "ci-memory",
+            "https://ci-memory-a.example.com",
+            Some("A"),
+            Some("core"),
+        );
+
+        // Not even as the only candidate.
+        assert!(matches!(
+            select_memory(std::slice::from_ref(&mine), None, None),
+            MemorySelection::NeedsChoice(_)
+        ));
+        // A Hub slug that happens to match a self-hosted one selects the Hub.
+        assert!(matches!(
+            select_memory(&[hub.clone(), mine.clone()], Some("core"), None),
+            MemorySelection::Chosen(c) if !c.is_self_hosted()
+        ));
+        assert!(matches!(
+            select_memory(std::slice::from_ref(&mine), Some("core"), None),
+            MemorySelection::NeedsChoice(_)
+        ));
+        // With no prior choice, a Hub Memory beside a self-hosted one is asked about too.
+        assert!(matches!(
+            select_memory(&[hub, mine], None, None),
+            MemorySelection::NeedsChoice(list) if list.len() == 2
+        ));
+    }
+
+    #[test]
+    fn the_chosen_self_hosted_memory_stays_chosen_while_portal_lists_it() {
+        let mine = self_hosted("https://mem.example.com/", "mine", "urn:ci:device:sh-1");
+        let hub = app(
+            "ci-memory",
+            "https://ci-memory-a.example.com",
+            Some("A"),
+            Some("a"),
+        );
+        assert!(matches!(
+            select_memory(
+                &[hub.clone(), mine.clone()],
+                Some("a"),
+                Some("urn:ci:device:sh-1")
+            ),
+            MemorySelection::Chosen(c) if c == mine
+        ));
+        // Gone from the list: ask, never move to the only other one.
+        assert!(matches!(
+            select_memory(&[hub], Some("a"), Some("urn:ci:device:sh-1")),
+            MemorySelection::NeedsChoice(_)
+        ));
+        assert_eq!(
+            select_memory(&[], None, Some("urn:ci:device:sh-1")),
+            MemorySelection::None
         );
     }
 
@@ -328,7 +513,7 @@ mod tests {
             Some("A"),
             Some("a"),
         )];
-        match select_memory(&c, None) {
+        match select_memory(&c, None, None) {
             MemorySelection::Chosen(app) => assert_eq!(app.device_slug.as_deref(), Some("a")),
             other => panic!("expected Chosen, got {other:?}"),
         }
@@ -350,7 +535,7 @@ mod tests {
                 Some("b"),
             ),
         ];
-        match select_memory(&c, Some("b")) {
+        match select_memory(&c, Some("b"), None) {
             MemorySelection::Chosen(app) => {
                 assert_eq!(app.device_slug.as_deref(), Some("b"));
                 assert!(app.url.contains("memory-b"));
@@ -375,7 +560,7 @@ mod tests {
                 Some("b"),
             ),
         ];
-        match select_memory(&c, None) {
+        match select_memory(&c, None, None) {
             MemorySelection::NeedsChoice(list) => assert_eq!(list.len(), 2),
             other => panic!("expected NeedsChoice, got {other:?}"),
         }
