@@ -1,0 +1,7 @@
+{
+  "mode": "specs-only",
+  "spec": {
+    "dir": "spec",
+    "exclude": ["dafny", "lemmascript", "vibelang"]
+  }
+}

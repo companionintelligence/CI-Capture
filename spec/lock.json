@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "specs": {
+    "spec/index.md": {
+      "@document": "06312583edf13d705ec1451ad3fc03ee3995f219c3c1ebdbe9c4206806c6772b"
+    },
+    "spec/queue/index.md": {
+      "@document": "b71856da51ae1f4682a613be7c037e8af83245b0783233d524e2d56d78650635",
+      "## Story: Durable local queue and idempotent upload": "bf6337950ccfcb8a7ed24677305fdeb5208db58382934978b92aa1a9af239825",
+      "Story: Durable local queue and idempotent upload / Queued items are acknowledged only after durable local persistence": {
+        "prose": "641843b84a0efe5540231b97db72e86257bf38bc0f6a09d5a93b327f25af3bcf",
+        "quint": "a99c9aad2c9cf976d7a43d7a658b0db04e25fdebe0d5f95073ed9b2185cd8dd2"
+      }
+    }
+  },
+  "contracts": {},
+  "unproved": {}
+}
