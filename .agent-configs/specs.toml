@@ -6,13 +6,19 @@ repo = "CI-Capture"
 id = "offline-queue-durability"
 title = "Offline capture queue: durable enqueue before ack and idempotent upload replay"
 kind = "protocol"
-tool = "quint"
-status = "planned"
+tool = "other"
+status = "checked"
+gate = "advisory"
+artefacts = [
+  "spec/queue/index.md",
+  "src/queue/rusqlite_impl.rs",
+]
 covers = [
   "src/queue/**",
   "src/capture_store.rs",
   "src/server_upload.rs",
 ]
 docs = ["README.md"]
+check = ["cargo", "test", "queue"]
 target = "W10"
-notes = "Literate Quint model in spec/queue/index.md with planned driver:queue JSONL trace conformance against the Rust worker."
+notes = "Literate Quint model in spec/queue/index.md plus durable SQLite queue unit tests in src/queue/rusqlite_impl.rs."

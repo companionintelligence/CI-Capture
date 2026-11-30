@@ -451,6 +451,57 @@ mod tests {
             assert_eq!(batch[0].event_id, "survives");
         }
     }
+
+    // spec/queue/index.md, "Queued items are acknowledged only after durable local persistence"
+    #[test]
+    fn durable_enqueue_retry_and_ack_survives_reopen() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+
+        // 1. Enqueue durably on disk.
+        {
+            let q = Queue::open(&path).unwrap();
+            q.enqueue(&evt("durable-1")).unwrap();
+            assert_eq!(q.depth().unwrap(), 1);
+        }
+
+        // 2. Reopen, claim, and record a retryable failure.
+        {
+            let q = Queue::open(&path).unwrap();
+            let batch = q.take_batch(10).unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].event_id, "durable-1");
+            assert_eq!(batch[0].attempts, 0);
+            assert!(batch[0].first_failed_at.is_none());
+
+            q.requeue("durable-1", Duration::from_secs(0), "transient 503")
+                .unwrap();
+        }
+
+        // 3. Reopen again: retry state is persisted; ack removes it permanently.
+        {
+            let q = Queue::open(&path).unwrap();
+            let batch = q.take_batch(10).unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].event_id, "durable-1");
+            assert_eq!(batch[0].attempts, 1);
+            assert!(batch[0].first_failed_at.is_some());
+            assert_eq!(
+                q.last_error("durable-1").unwrap().as_deref(),
+                Some("transient 503")
+            );
+
+            q.ack("durable-1").unwrap();
+            assert_eq!(q.depth().unwrap(), 0);
+        }
+
+        // 4. Reopen after ack: item stays deleted.
+        {
+            let q = Queue::open(&path).unwrap();
+            assert_eq!(q.depth().unwrap(), 0);
+            assert!(q.take_batch(10).unwrap().is_empty());
+        }
+    }
 }
 
 #[cfg(test)]
