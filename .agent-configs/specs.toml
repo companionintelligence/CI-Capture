@@ -1,0 +1,18 @@
+#:schema https://raw.githubusercontent.com/companionintelligence/CI-Agent-Sync/main/integrations/verification/specs.schema.json
+version = 1
+repo = "CI-Capture"
+
+[[spec]]
+id = "offline-queue-durability"
+title = "Offline capture queue: durable enqueue before ack and idempotent upload replay"
+kind = "protocol"
+tool = "quint"
+status = "planned"
+covers = [
+  "src/queue/**",
+  "src/capture_store.rs",
+  "src/server_upload.rs",
+]
+docs = ["README.md"]
+target = "W10"
+notes = "Literate Quint model in spec/queue/index.md with planned driver:queue JSONL trace conformance against the Rust worker."
