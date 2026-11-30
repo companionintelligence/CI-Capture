@@ -14,6 +14,10 @@
 //! The returned `id_token` is the JWKS-signed JWT CI-Server validates; the
 //! applet forwards it as `Authorization: Bearer …` on ingest.
 //!
+//! For a self-hosted Memory the code exchange also names it with `resource`
+//! (RFC 8707), so the id_token is addressed to that Memory
+//! ([`ResourceRequest`]).
+//!
 //! A few discovery fields (`jwks_uri`, `userinfo_endpoint`,
 //! `end_session_endpoint`) and the `exp` claim are decoded for completeness but
 //! not yet consumed.
@@ -80,7 +84,31 @@ pub struct IdClaims {
 pub struct LoginOutcome {
     pub tokens: TokenSet,
     pub claims: IdClaims,
+    /// The id_token is addressed to the requested `resource`.
+    pub addressed: bool,
 }
+
+/// The appliance a sign-in's id_token is for, named at the code exchange: the
+/// one place the Portal honours `resource`.
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceRequest<'a> {
+    pub resource: &'a str,
+    /// When the Portal refuses it, finish the sign-in unaddressed instead of
+    /// failing.
+    pub optional: bool,
+}
+
+/// The Portal would not address this sign-in to the requested `resource`.
+#[derive(Debug)]
+pub struct ResourceRefused;
+
+impl std::fmt::Display for ResourceRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the portal would not address this sign-in to that resource")
+    }
+}
+
+impl std::error::Error for ResourceRefused {}
 
 // ── PKCE / random ───────────────────────────────────────────────────────────
 
@@ -148,14 +176,18 @@ pub async fn exchange_code(
     cfg: &OidcConfig,
     code: &str,
     verifier: &str,
+    resource: Option<&str>,
 ) -> Result<TokenSet> {
-    let params = [
+    let mut params = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", cfg.redirect_uri.as_str()),
         ("client_id", cfg.client_id.as_str()),
         ("code_verifier", verifier),
     ];
+    if let Some(resource) = resource {
+        params.push(("resource", resource));
+    }
     let resp = client
         .post(&disco.token_endpoint)
         .header("accept", "application/json")
@@ -166,9 +198,66 @@ pub async fn exchange_code(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        if resource.is_some() && error_code(&body).as_deref() == Some("invalid_target") {
+            return Err(ResourceRefused.into());
+        }
         bail!("token exchange failed: HTTP {status}{}", trim_body(&body));
     }
     resp.json().await.context("parsing token response")
+}
+
+/// Exchange the code, naming `request`'s resource when there is one. Returns the
+/// tokens and whether the id_token is addressed to it.
+async fn exchange_addressed(
+    client: &Client,
+    disco: &Discovery,
+    cfg: &OidcConfig,
+    code: &str,
+    verifier: &str,
+    request: Option<ResourceRequest<'_>>,
+) -> Result<(TokenSet, bool)> {
+    let Some(request) = request else {
+        let tokens = exchange_code(client, disco, cfg, code, verifier, None).await?;
+        return Ok((tokens, false));
+    };
+    match exchange_code(client, disco, cfg, code, verifier, Some(request.resource)).await {
+        Ok(tokens) => {
+            // A Portal that ignores `resource` answers with an unaddressed token.
+            let addressed = tokens
+                .id_token
+                .as_deref()
+                .is_some_and(|jwt| addressed_to(jwt, request.resource));
+            if !addressed && !request.optional {
+                return Err(ResourceRefused.into());
+            }
+            Ok((tokens, addressed))
+        }
+        // The Portal refuses the resource before consuming the code, so the same
+        // code can finish the sign-in without it.
+        Err(err) if request.optional && err.is::<ResourceRefused>() => {
+            let tokens = exchange_code(client, disco, cfg, code, verifier, None).await?;
+            Ok((tokens, false))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether an id_token's `aud` names `resource`. Unverified, like
+/// [`decode_id_claims`]: the Memory it goes to verifies the signature.
+pub fn addressed_to(id_token: &str, resource: &str) -> bool {
+    let Some(claims) = id_token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    match claims.get("aud") {
+        Some(serde_json::Value::String(aud)) => aud == resource,
+        Some(serde_json::Value::Array(all)) => all.iter().any(|a| a.as_str() == Some(resource)),
+        _ => false,
+    }
 }
 
 pub async fn refresh(
@@ -239,18 +328,22 @@ pub fn token_expiring(
 /// enough), and Rust's boundary panic quotes the offending string — turning the
 /// whole response body into a panic payload.
 fn trim_body(body: &str) -> String {
-    let code = serde_json::from_str::<serde_json::Value>(body)
+    match error_code(body) {
+        Some(code) => format!(" — {code}"),
+        None => String::new(),
+    }
+}
+
+/// The OAuth `error` code of a token-endpoint failure, if it has a well-formed one.
+fn error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .as_ref()
         .and_then(|v| v.get("error"))
         .and_then(|e| e.as_str())
         .map(str::trim)
         .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        .map(str::to_owned);
-    match code {
-        Some(code) => format!(" — {code}"),
-        None => String::new(),
-    }
+        .map(str::to_owned)
 }
 
 // ── Loopback callback server ────────────────────────────────────────────────
@@ -420,8 +513,13 @@ async fn accept_code(listener: TcpListener) -> Result<(String, Option<String>)> 
 // ── Orchestration ───────────────────────────────────────────────────────────
 
 /// Run the full interactive login. `open_browser` is invoked with the
-/// authorization URL (the caller opens it in the system browser).
-pub async fn login(cfg: &OidcConfig, open_browser: impl Fn(&str)) -> Result<LoginOutcome> {
+/// authorization URL (the caller opens it in the system browser). With
+/// `resource`, the id_token is asked to be addressed to that appliance.
+pub async fn login(
+    cfg: &OidcConfig,
+    resource: Option<ResourceRequest<'_>>,
+    open_browser: impl Fn(&str),
+) -> Result<LoginOutcome> {
     let client = Client::builder()
         .no_proxy()
         .use_rustls_tls()
@@ -453,17 +551,23 @@ pub async fn login(cfg: &OidcConfig, open_browser: impl Fn(&str)) -> Result<Logi
         bail!("OIDC state mismatch (possible CSRF) — aborting sign-in");
     }
 
-    let tokens = exchange_code(&client, &disco, &bound, &code, &verifier).await?;
+    let (tokens, addressed) =
+        exchange_addressed(&client, &disco, &bound, &code, &verifier, resource).await?;
     let claims = match tokens.id_token.as_deref() {
         Some(jwt) => decode_id_claims(jwt).unwrap_or_default(),
         None => IdClaims::default(),
     };
-    Ok(LoginOutcome { tokens, claims })
+    Ok(LoginOutcome {
+        tokens,
+        claims,
+        addressed,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_http;
 
     fn cfg() -> OidcConfig {
         OidcConfig {
@@ -658,6 +762,105 @@ mod tests {
             body.contains("data:image/png;base64,"),
             "callback page should embed chroma logo as a PNG data URI"
         );
+    }
+
+    const RESOURCE: &str = "urn:ci:device:sh-1";
+
+    /// A Portal that addresses `resource` when `honour` is set, ignores it when
+    /// not, and refuses it with `invalid_target` when `refuse` is set.
+    fn portal(honour: bool, refuse: bool) -> mock_http::Server {
+        mock_http::Server::start(move |origin, request| {
+            if request.path.ends_with("openid-configuration") {
+                return (200, mock_http::discovery_document(origin));
+            }
+            let asked = request.body.contains("resource=");
+            if asked && refuse {
+                return (400, r#"{"error":"invalid_target"}"#.into());
+            }
+            let aud = if asked && honour {
+                serde_json::json!(["ci-applet", RESOURCE])
+            } else {
+                serde_json::json!("ci-applet")
+            };
+            let id_token = mock_http::jwt(serde_json::json!({ "sub": "u", "aud": aud }));
+            (
+                200,
+                serde_json::json!({ "access_token": "a", "id_token": id_token }).to_string(),
+            )
+        })
+    }
+
+    fn token_requests(server: &mock_http::Server) -> Vec<String> {
+        server
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .map(|r| r.body)
+            .collect()
+    }
+
+    async fn sign_in_to(server: &mock_http::Server, optional: bool) -> Result<LoginOutcome> {
+        let cfg = OidcConfig {
+            issuer: format!("{}/api/auth", server.origin),
+            redirect_uri: "http://127.0.0.1:0/callback".into(),
+            ..OidcConfig::default()
+        };
+        let request = ResourceRequest {
+            resource: RESOURCE,
+            optional,
+        };
+        login(&cfg, Some(request), mock_http::fake_browser).await
+    }
+
+    #[tokio::test]
+    async fn the_resource_is_named_at_the_code_exchange() {
+        let server = portal(true, false);
+        let outcome = sign_in_to(&server, false).await.unwrap();
+
+        assert!(outcome.addressed);
+        let requests = token_requests(&server);
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].contains("resource=urn%3Aci%3Adevice%3Ash-1"),
+            "{}",
+            requests[0]
+        );
+        // The authorize call itself is untouched.
+        assert!(requests[0].contains("grant_type=authorization_code"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_resource_fails_an_explicit_sign_in() {
+        for server in [portal(false, true), portal(false, false)] {
+            let err = sign_in_to(&server, false).await.map(|_| ()).unwrap_err();
+            assert!(err.is::<ResourceRefused>(), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_resource_can_still_finish_the_sign_in_unaddressed() {
+        let server = portal(false, true);
+        let outcome = sign_in_to(&server, true).await.unwrap();
+
+        assert!(!outcome.addressed);
+        let requests = token_requests(&server);
+        assert_eq!(requests.len(), 2, "retried with the same code");
+        assert!(!requests[1].contains("resource="));
+        assert!(requests[1].contains("code=the-code"));
+
+        // A Portal that silently ignores it reads the same way.
+        let outcome = sign_in_to(&portal(false, false), true).await.unwrap();
+        assert!(!outcome.addressed);
+    }
+
+    #[test]
+    fn addressed_to_reads_aud() {
+        let list = mock_http::jwt(serde_json::json!({ "aud": ["ci-applet", RESOURCE] }));
+        assert!(addressed_to(&list, RESOURCE));
+        assert!(!addressed_to(&list, "urn:ci:device:sh-2"));
+        let single = mock_http::jwt(serde_json::json!({ "aud": "ci-applet" }));
+        assert!(!addressed_to(&single, RESOURCE));
+        assert!(!addressed_to("not-a-jwt", RESOURCE));
     }
 
     #[tokio::test]

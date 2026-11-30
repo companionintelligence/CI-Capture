@@ -29,11 +29,14 @@ mod locale;
 mod lock_detect;
 #[cfg(feature = "legacy-minio")]
 mod minio;
+#[cfg(test)]
+mod mock_http;
 mod oidc;
 mod onboarding_ui;
 mod permissions;
 mod portal_apps;
 mod queue;
+mod self_hosted;
 mod server_check;
 mod server_common;
 mod server_ingest;
@@ -82,7 +85,12 @@ enum AppEvent {
     ReloadConfig,
     OnboardingClosed,
     UploadClosed,
-    PairingFinished { success: bool, message: String },
+    PairingFinished {
+        success: bool,
+        message: String,
+    },
+    /// The background loop found the sign-in expired, or no longer expired.
+    AuthStateChanged,
 }
 
 /// Re-attach stdout/stderr to the terminal that launched us, on Windows GUI
@@ -316,7 +324,6 @@ fn main() -> Result<()> {
     let initial_config = config;
 
     let worker = WorkerHandle::spawn(initial_config.clone());
-    spawn_token_refresh(worker.clone(), Arc::clone(&shared_config));
 
     // Build the event loop first: on Linux `tao` initializes GTK here, and the
     // tray menu/icon below are GTK objects that panic ("GTK has not been
@@ -324,6 +331,7 @@ fn main() -> Result<()> {
     // through GTK, so this ordering is Linux-critical but harmless there.
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    spawn_token_refresh(worker.clone(), Arc::clone(&shared_config), proxy.clone());
 
     let menu_state = MenuState::new(&initial_config).context("building tray menu")?;
     menu_state.refresh_labels(&initial_config, worker.is_running());
@@ -519,6 +527,15 @@ impl AppController {
                 // the whole handler, unlike Settings/Onboarding above.
                 self.upload_pid = None;
             }
+            AppEvent::AuthStateChanged => {
+                // Relabel only: the worker already has this credential.
+                let config = self
+                    .manager
+                    .load_or_default()
+                    .unwrap_or_else(|_| self.current_config());
+                self.menu_state
+                    .refresh_labels(&config, self.worker.is_running());
+            }
             AppEvent::PairingFinished { success, message } => {
                 self.pairing_in_progress = false;
                 if success {
@@ -656,6 +673,7 @@ impl AppController {
         config.server.applet_auth_token = None;
         config.identity.user_id = None;
         config.identity.device_id = None;
+        config.server.self_hosted_resource = None;
         if config.server.url_source == config::ServerUrlSource::Discovered {
             config.server.portal_url.clear();
             config.server.bound_device_slug = None;
@@ -905,7 +923,11 @@ impl MenuState {
         let connection = tray_connection(config);
         let backlog = crate::backlog::collect(config);
         let disconnected = !matches!(connection, TrayConnection::Ready);
-        let status = if crate::backlog::should_warn(&backlog, disconnected) {
+        // Says why uploads fail, so it outranks the backlog they leave behind.
+        let expired = server_ingest::sign_in_expired(config, Utc::now());
+        let status = if expired {
+            t!("tray.state_sign_in_expired")
+        } else if crate::backlog::should_warn(&backlog, disconnected) {
             t!("tray.state_backlog", count = backlog.waiting_count())
         } else {
             match connection {
@@ -962,7 +984,9 @@ impl MenuState {
             t!("tray.memory_url_value", url = memory_url)
         });
         let signed_in = config.oidc_session.is_some() || server_ingest::is_configured(config);
-        if let Some(session) = &config.oidc_session {
+        if expired {
+            self.login_item.set_text(&*t!("tray.sign_in_again"));
+        } else if let Some(session) = &config.oidc_session {
             let who = session
                 .name
                 .as_deref()
@@ -1476,22 +1500,54 @@ fn is_first_run(config: &AppConfig) -> bool {
     !config.onboarding_completed && !server_ingest::is_configured(config)
 }
 
+/// Sign in with the Portal. An install connected to a self-hosted Memory signs
+/// in addressed to it.
 pub(crate) fn login_with_portal() -> Result<String> {
+    sign_in(None)
+}
+
+/// The person chose a self-hosted Memory: sign in addressed to it, then connect
+/// there ([`self_hosted::connect`]).
+pub(crate) fn connect_self_hosted(choice: &portal_apps::PortalApp) -> Result<String> {
+    sign_in(Some(choice))
+}
+
+fn sign_in(chosen: Option<&portal_apps::PortalApp>) -> Result<String> {
     let manager = ConfigManager::new().context("loading config manager for sign-in")?;
-    let oidc_config = manager
+    sign_in_with(&manager, chosen, |url| {
+        if let Err(err) = open_url(url) {
+            log::error!("failed to open browser for sign-in: {err:?}");
+        }
+    })
+}
+
+fn sign_in_with(
+    manager: &ConfigManager,
+    chosen: Option<&portal_apps::PortalApp>,
+    open_browser: impl Fn(&str),
+) -> Result<String> {
+    let before = manager
         .load_or_default()
-        .context("loading config for sign-in")?
-        .oidc;
+        .context("loading config for sign-in")?;
+    // The self-hosted Memory the id_token is for, if any.
+    let target = chosen.cloned().or_else(|| self_hosted::bound(&before));
+    let resource =
+        target
+            .as_ref()
+            .and_then(|t| t.resource())
+            .map(|resource| oidc::ResourceRequest {
+                resource,
+                optional: chosen.is_none(),
+            });
 
     let runtime = Runtime::new().context("creating runtime for portal sign-in")?;
     let outcome = runtime
-        .block_on(async {
-            oidc::login(&oidc_config, |url| {
-                if let Err(err) = open_url(url) {
-                    log::error!("failed to open browser for sign-in: {err:?}");
-                }
-            })
-            .await
+        .block_on(oidc::login(&before.oidc, resource, open_browser))
+        .map_err(|err| match &target {
+            Some(target) if err.is::<oidc::ResourceRefused>() => {
+                anyhow!("{}", t!("tray.self_hosted.not_addressed", url = target.url))
+            }
+            _ => err,
         })
         .context("OIDC sign-in")?;
 
@@ -1500,8 +1556,47 @@ pub(crate) fn login_with_portal() -> Result<String> {
     let mut config = manager
         .load_or_default()
         .context("reloading config after sign-in")?;
+    // …but a self-hosted Memory chosen or left meanwhile must not get a token
+    // meant for another, or the other way round.
+    if chosen.is_none() && self_hosted::bound(&config) != self_hosted::bound(&before) {
+        bail!("{}", t!("tray.self_hosted.changed_meanwhile"));
+    }
 
-    let id_token = outcome.tokens.id_token.clone();
+    let session = session_from(&outcome);
+
+    // Map the OIDC subject onto the user id when it's a UUID.
+    if let Some(sub) = &outcome.claims.sub
+        && let Ok(uid) = Uuid::parse_str(sub)
+    {
+        config.identity.user_id = Some(uid);
+    }
+
+    let note = match &target {
+        Some(target) if outcome.addressed => runtime.block_on(self_hosted::connect(
+            &mut config,
+            session,
+            target,
+            chosen.is_some(),
+        ))?,
+        // Only a repeat sign-in gets here: a chosen Memory needs an addressed token.
+        Some(_) => self_hosted::refused(&mut config, session),
+        None => connect_hub(&runtime, &mut config, session, &outcome),
+    };
+
+    manager
+        .save(&config)
+        .context("saving config after sign-in")?;
+
+    let who = outcome
+        .claims
+        .name
+        .or(outcome.claims.email)
+        .or(outcome.claims.sub)
+        .unwrap_or_else(|| t!("tray.login.your_account").to_string());
+    Ok(t!("tray.login.signed_in", who = who, note = note).to_string())
+}
+
+fn session_from(outcome: &oidc::LoginOutcome) -> config::OidcSession {
     // Prefer the id_token's own exp claim (the id_token is the ingest
     // bearer); expires_in describes the access token.
     let expires_at = outcome
@@ -1514,39 +1609,43 @@ pub(crate) fn login_with_portal() -> Result<String> {
                 .expires_in
                 .map(|secs| Utc::now() + chrono::Duration::seconds(secs))
         });
-
-    config.oidc_session = Some(config::OidcSession {
-        id_token: id_token.clone(),
+    config::OidcSession {
+        id_token: outcome.tokens.id_token.clone(),
         access_token: Some(outcome.tokens.access_token.clone()),
         refresh_token: outcome.tokens.refresh_token.clone(),
         expires_at,
         subject: outcome.claims.sub.clone(),
         email: outcome.claims.email.clone(),
         name: outcome.claims.name.clone(),
-    });
+    }
+}
+
+/// The sign-in of an install on a Hub Memory (or none yet). Returns the
+/// sentence about where captures go.
+fn connect_hub(
+    runtime: &Runtime,
+    config: &mut AppConfig,
+    session: config::OidcSession,
+    outcome: &oidc::LoginOutcome,
+) -> String {
+    let id_token = session.id_token.clone();
+    config.oidc_session = Some(session);
 
     // The id_token is the bearer CI-Server validates on ingest.
     if let Some(token) = id_token.clone() {
         config.server.applet_auth_token = Some(token);
     }
 
-    // Map the OIDC subject onto the user id when it's a UUID.
-    if let Some(sub) = &outcome.claims.sub
-        && let Ok(uid) = Uuid::parse_str(sub)
-    {
-        config.identity.user_id = Some(uid);
-    }
-
     // Ask the Portal where this user's Companion Memory runs, so a fresh install
     // never has to be told. Strictly best-effort: sign-in has already succeeded
     // and must not be reported as failed because discovery didn't work.
-    let discovery_note = resolve_core_url(&runtime, &mut config, &outcome.tokens.access_token);
+    let discovery_note = resolve_core_url(runtime, config, &outcome.tokens.access_token);
 
     // Best-effort: register this device so ingest has a server-side device id.
     if config.identity.device_id.is_none()
         && let Some(token) = id_token.as_deref()
     {
-        match runtime.block_on(async { register_device(&config, token).await }) {
+        match runtime.block_on(async { register_device(config, token).await }) {
             Ok(device_id) => {
                 config.identity.device_id = Some(device_id);
                 log::info!("registered device {device_id} with CI-Server");
@@ -1562,7 +1661,7 @@ pub(crate) fn login_with_portal() -> Result<String> {
     if !config.server.portal_url.trim().is_empty()
         && let Some(token) = id_token.as_deref()
     {
-        match runtime.block_on(async { mint_api_key(&config, token).await }) {
+        match runtime.block_on(async { mint_api_key(config, token).await }) {
             Ok(key) => {
                 config.server.applet_auth_token = Some(key);
                 log::info!("minted durable CI-Server api key for ingest");
@@ -1573,17 +1672,7 @@ pub(crate) fn login_with_portal() -> Result<String> {
         }
     }
 
-    manager
-        .save(&config)
-        .context("saving config after sign-in")?;
-
-    let who = outcome
-        .claims
-        .name
-        .or(outcome.claims.email)
-        .or(outcome.claims.sub)
-        .unwrap_or_else(|| t!("tray.login.your_account").to_string());
-    Ok(t!("tray.login.signed_in", who = who, note = discovery_note).to_string())
+    discovery_note
 }
 
 /// Resolve the Companion Memory server address from CI-Portal after sign-in.
@@ -1619,7 +1708,8 @@ fn resolve_core_url(runtime: &Runtime, config: &mut AppConfig, access_token: &st
         Discovery::Ok(apps) => {
             let candidates = portal_apps::memory_candidates(&apps);
             let prior = config.server.bound_device_slug.clone();
-            match portal_apps::select_memory(&candidates, prior.as_deref()) {
+            // No self-hosted Memory is connected here, so none can be Chosen.
+            match portal_apps::select_memory(&candidates, prior.as_deref(), None) {
                 MemorySelection::None => t!("tray.discovery.none").into_owned(),
                 MemorySelection::Chosen(core) => {
                     portal_apps::apply_discovered_memory(config, &core);
@@ -1639,7 +1729,11 @@ fn resolve_core_url(runtime: &Runtime, config: &mut AppConfig, access_token: &st
                         "Companion Memory discovery found {} devices; user must choose",
                         list.len()
                     );
-                    t!("tray.discovery.multiple", count = list.len()).into_owned()
+                    if list.iter().any(portal_apps::PortalApp::is_self_hosted) {
+                        t!("tray.discovery.self_hosted").into_owned()
+                    } else {
+                        t!("tray.discovery.multiple", count = list.len()).into_owned()
+                    }
                 }
             }
         }
@@ -1915,7 +2009,13 @@ fn failure_backoff_ticks(consecutive_failures: u32) -> u32 {
 /// fields this loop owns — never a whole-config write from a stale snapshot —
 /// so concurrent saves from the settings process or a fresh sign-in are
 /// respected, and the atomic `ConfigManager::save` keeps the file untorn.
-fn spawn_token_refresh(worker: WorkerHandle, shared: Arc<Mutex<AppConfig>>) {
+///
+/// It also tells the tray when the sign-in expires, so uploads don't just stop.
+fn spawn_token_refresh(
+    worker: WorkerHandle,
+    shared: Arc<Mutex<AppConfig>>,
+    proxy: EventLoopProxy<AppEvent>,
+) {
     thread::spawn(move || {
         let Ok(manager) = ConfigManager::new() else {
             log::error!("token-refresh: cannot open config manager");
@@ -1935,6 +2035,7 @@ fn spawn_token_refresh(worker: WorkerHandle, shared: Arc<Mutex<AppConfig>>) {
         let mut skip_refresh_ticks: u32 = 0;
         let mut skip_registration_ticks: u32 = 0;
         let mut skip_mint_ticks: u32 = 0;
+        let mut expired = false;
         loop {
             match token_refresh_tick(
                 &manager,
@@ -1973,6 +2074,18 @@ fn spawn_token_refresh(worker: WorkerHandle, shared: Arc<Mutex<AppConfig>>) {
                     }
                 }
                 Err(err) => log::warn!("token-refresh tick failed: {err:?}"),
+            }
+            if let Ok(config) = manager.load_or_default() {
+                let now_expired = server_ingest::sign_in_expired(&config, Utc::now());
+                if now_expired != expired {
+                    expired = now_expired;
+                    if expired {
+                        log::warn!(
+                            "sign-in expired: Memory refuses uploads until the user signs in again"
+                        );
+                    }
+                    let _ = proxy.send_event(AppEvent::AuthStateChanged);
+                }
             }
             thread::sleep(TOKEN_REFRESH_CHECK);
             skip_refresh_ticks = skip_refresh_ticks.saturating_sub(1);
@@ -2077,7 +2190,9 @@ fn token_refresh_tick(
                 // Same reload → merge → save discipline; only fill a still-
                 // empty device id.
                 let mut fresh = manager.load_or_default()?;
-                if fresh.identity.device_id.is_none() {
+                if fresh.identity.device_id.is_none()
+                    && fresh.server.portal_url == config.server.portal_url
+                {
                     fresh.identity.device_id = Some(device_id);
                     manager
                         .save(&fresh)
@@ -2100,20 +2215,42 @@ fn token_refresh_tick(
     //    time): the exchange only works while the id_token is still fresh, so
     //    retry from here until it expires. Pasted api keys and already-minted
     //    keys never equal the session id_token, so they're left alone.
+    // A self-hosted Memory gets only an id_token addressed to it, and mints a
+    // key limited to capture.
     let config = manager.load_or_default()?;
     if try_mint
         && let Some(session) = config.oidc_session.clone()
         && let Some(id_token) = session.id_token.clone()
         && config.server.applet_auth_token.as_deref() == Some(id_token.as_str())
         && !config.server.portal_url.trim().is_empty()
+        && config
+            .server
+            .self_hosted_resource
+            .as_deref()
+            .is_none_or(|resource| oidc::addressed_to(&id_token, resource))
         && !oidc::token_expiring(session.expires_at, Utc::now(), skew)
     {
-        match runtime.block_on(async { mint_api_key(&config, &id_token).await }) {
+        let minted = runtime.block_on(async {
+            if config.server.self_hosted_resource.is_some() {
+                self_hosted::mint_capture_key(
+                    &config.server.portal_url,
+                    &id_token,
+                    &applet_api_key_name(),
+                )
+                .await
+                .map_err(anyhow::Error::new)
+            } else {
+                mint_api_key(&config, &id_token).await
+            }
+        });
+        match minted {
             Ok(key) => {
                 // Reload → merge → save; only swap the bearer if it is still
-                // the id_token we exchanged.
+                // the id_token we exchanged, for the same server.
                 let mut fresh = manager.load_or_default()?;
-                if fresh.server.applet_auth_token.as_deref() == Some(id_token.as_str()) {
+                if fresh.server.applet_auth_token.as_deref() == Some(id_token.as_str())
+                    && fresh.server.portal_url == config.server.portal_url
+                {
                     fresh.server.applet_auth_token = Some(key);
                     manager.save(&fresh).context("persisting minted api key")?;
                     *shared.lock() = fresh.clone();
@@ -2152,7 +2289,18 @@ fn apply_refreshed_tokens(
         session.refresh_token = tokens.refresh_token;
     }
 
-    match tokens.id_token {
+    // A self-hosted Memory takes only an id_token addressed to it, which a
+    // refresh does not produce: an unaddressed one must never replace the
+    // bearer that goes there.
+    let new_id_token = tokens.id_token.filter(|token| {
+        config
+            .server
+            .self_hosted_resource
+            .as_deref()
+            .is_none_or(|resource| oidc::addressed_to(token, resource))
+    });
+
+    match new_id_token {
         Some(id_token) => {
             let claims = oidc::decode_id_claims(&id_token).unwrap_or_default();
             session.subject = claims.sub.or(session.subject);
@@ -2196,6 +2344,214 @@ mod tray_click_tests {
         assert!(tray_click_opens_settings(ClickType::Left));
         assert!(tray_click_opens_settings(ClickType::Double));
         assert!(!tray_click_opens_settings(ClickType::Right));
+    }
+}
+
+/// The whole sign-in, against a mock Portal and a mock Companion Memory, on a
+/// scratch `config.json`.
+#[cfg(test)]
+mod self_hosted_sign_in_tests {
+    use super::*;
+    use crate::mock_http::{self, jwt};
+    use portal_apps::{PortalApp, SelfHosted};
+
+    const RESOURCE: &str = "urn:ci:device:sh-1";
+
+    fn key() -> String {
+        "a".repeat(64)
+    }
+
+    /// A Memory that mints `key()` and registers devices.
+    fn memory() -> mock_http::Server {
+        mock_http::Server::start(|_, request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/keys") => (200, "[]".into()),
+                ("POST", "/api/keys") => (201, serde_json::json!({ "key": key() }).to_string()),
+                ("POST", "/api/devices") => (
+                    201,
+                    serde_json::json!({ "device_id": Uuid::new_v4().to_string() }).to_string(),
+                ),
+                ("GET", "/api/devices") => (200, "[]".into()),
+                _ => (404, "{}".into()),
+            }
+        })
+    }
+
+    /// A Portal listing `apps`, addressing an id_token when asked to.
+    fn portal(apps: serde_json::Value) -> mock_http::Server {
+        mock_http::Server::start(move |origin, request| {
+            if request.path.ends_with("openid-configuration") {
+                (200, mock_http::discovery_document(origin))
+            } else if request.path.starts_with("/api/users/me/apps") {
+                (200, serde_json::json!({ "apps": apps }).to_string())
+            } else {
+                let aud = if request.body.contains("resource=") {
+                    serde_json::json!(["ci-applet", RESOURCE])
+                } else {
+                    serde_json::json!("ci-applet")
+                };
+                let exp = Utc::now().timestamp() + 3600;
+                let id_token = jwt(serde_json::json!({ "sub": "me", "aud": aud, "exp": exp }));
+                (
+                    200,
+                    serde_json::json!({
+                        "access_token": "access", "id_token": id_token, "refresh_token": "r"
+                    })
+                    .to_string(),
+                )
+            }
+        })
+    }
+
+    fn manager(dir: &tempfile::TempDir, portal: &mock_http::Server) -> ConfigManager {
+        let manager = ConfigManager::at(dir.path().join("config.json"));
+        let mut config = AppConfig::default();
+        config.oidc.issuer = format!("{}/api/auth", portal.origin);
+        manager.save(&config).unwrap();
+        manager
+    }
+
+    fn token_exchanges(portal: &mock_http::Server) -> Vec<String> {
+        portal
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.ends_with("/token"))
+            .map(|r| r.body)
+            .collect()
+    }
+
+    #[test]
+    fn choosing_a_self_hosted_memory_and_signing_in_again() {
+        let memory = memory();
+        let portal = portal(serde_json::json!([]));
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir, &portal);
+        let url = format!("{}/", memory.origin);
+        let choice = PortalApp {
+            slug: portal_apps::MEMORY_APP_SLUG.into(),
+            url: url.clone(),
+            device_name: Some("Mine".into()),
+            device_slug: Some("mine".into()),
+            self_hosted: Some(SelfHosted {
+                resource: RESOURCE.into(),
+            }),
+        };
+
+        let message = sign_in_with(&manager, Some(&choice), mock_http::fake_browser).unwrap();
+        assert!(message.contains(&url), "{message}");
+
+        let config = manager.load_or_default().unwrap();
+        assert_eq!(config.server.portal_url, url);
+        assert_eq!(
+            config.server.self_hosted_resource.as_deref(),
+            Some(RESOURCE)
+        );
+        assert_eq!(config.server.applet_auth_token, Some(key()));
+        assert!(config.identity.device_id.is_some());
+        assert!(!server_ingest::sign_in_expired(
+            &config,
+            Utc::now() + chrono::Duration::days(1)
+        ));
+
+        // "Sign in" again: addressed to the same Memory, the same key kept.
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+        let exchanges = token_exchanges(&portal);
+        assert_eq!(exchanges.len(), 2);
+        assert!(
+            exchanges
+                .iter()
+                .all(|body| body.contains("resource=urn%3Aci%3Adevice%3Ash-1"))
+        );
+        let mints = memory
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/api/keys")
+            .count();
+        assert_eq!(mints, 1);
+        assert_eq!(
+            manager.load_or_default().unwrap().server.applet_auth_token,
+            Some(key())
+        );
+    }
+
+    #[test]
+    fn a_lone_self_hosted_memory_is_not_picked_at_sign_in() {
+        let memory = memory();
+        let portal = portal(serde_json::json!([{
+            "slug": "ci-memory", "url": memory.origin, "deviceName": "Mine",
+            "deviceSlug": "mine", "resource": RESOURCE, "source": "self-hosted",
+            "scope": "this-computer"
+        }]));
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir, &portal);
+
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+
+        let config = manager.load_or_default().unwrap();
+        assert!(config.server.portal_url.is_empty());
+        assert_eq!(config.server.self_hosted_resource, None);
+        assert!(memory.requests().is_empty(), "nothing is sent to it");
+        let lookups: Vec<_> = portal
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/api/users/me/apps"))
+            .collect();
+        assert_eq!(
+            lookups[0].path,
+            "/api/users/me/apps?slug=ci-memory&include=self-hosted"
+        );
+        assert!(token_exchanges(&portal)[0].find("resource=").is_none());
+    }
+
+    #[test]
+    fn a_hub_memory_is_set_up_as_before() {
+        let memory = memory();
+        let portal = portal(serde_json::json!([{
+            "slug": "ci-memory", "url": memory.origin, "deviceName": "Hub",
+            "deviceSlug": "hub", "resource": "urn:ci:device:hub-1"
+        }]));
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir, &portal);
+
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+
+        let config = manager.load_or_default().unwrap();
+        assert_eq!(config.server.portal_url, format!("{}/", memory.origin));
+        assert_eq!(config.server.self_hosted_resource, None);
+        assert_eq!(config.server.applet_auth_token, Some(key()));
+        assert!(token_exchanges(&portal)[0].find("resource=").is_none());
+        let mint = memory
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "POST" && r.path == "/api/keys")
+            .expect("a key was minted");
+        assert!(!mint.body.contains("scopes"), "{}", mint.body);
+    }
+
+    #[test]
+    fn a_refresh_never_puts_an_unaddressed_token_on_a_self_hosted_memory() {
+        let addressed = jwt(serde_json::json!({ "aud": ["ci-applet", RESOURCE] }));
+        let unaddressed = jwt(serde_json::json!({ "aud": "ci-applet" }));
+        let mut config = AppConfig::default();
+        config.server.portal_url = "https://mem.example.com/".into();
+        config.server.self_hosted_resource = Some(RESOURCE.into());
+        config.server.applet_auth_token = Some(addressed.clone());
+        let previous = config::OidcSession {
+            id_token: Some(addressed.clone()),
+            ..Default::default()
+        };
+        let tokens: oidc::TokenSet = serde_json::from_value(serde_json::json!({
+            "access_token": "new", "id_token": unaddressed, "refresh_token": "r2"
+        }))
+        .unwrap();
+
+        apply_refreshed_tokens(&mut config, &previous, tokens);
+
+        assert_eq!(config.server.applet_auth_token, Some(addressed.clone()));
+        let session = config.oidc_session.unwrap();
+        assert_eq!(session.id_token, Some(addressed));
+        assert_eq!(session.access_token.as_deref(), Some("new"));
+        assert_eq!(session.refresh_token.as_deref(), Some("r2"));
     }
 }
 

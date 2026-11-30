@@ -132,6 +132,18 @@ settings.status.choose_memory.detail:
   en: Your account has several — pick one below
   es: Tu cuenta tiene varios — elige uno abajo
 
+settings.status.choose_memory.detail.self_hosted:
+  en: Pick the Memory this computer should send to
+  es: Elige a qué Memory debe enviar este equipo
+
+settings.status.sign_in_expired.title:
+  en: Sign in again
+  es: Vuelve a iniciar sesión
+
+settings.status.sign_in_expired.detail:
+  en: Your sign-in expired, so Memory refuses uploads
+  es: Tu sesión caducó, así que Memory rechaza los envíos
+
 settings.status.almost.title:
   en: Almost there
   es: Casi listo
@@ -244,6 +256,18 @@ settings.connection.memory_pick.empty:
 settings.connection.memory_pick.error:
   en: "Couldn't list Memories: %{error}"
   es: "No se pudieron listar Memories: %{error}"
+
+settings.connection.self_hosted:
+  en: Self-hosted. Using it opens your browser to sign in to this address.
+  es: Autoalojado. Al usarlo se abre el navegador para iniciar sesión en esta dirección.
+
+settings.connection.self_hosted.this_computer:
+  en: Self-hosted on the computer that added it. Only choose it if that is this one.
+  es: Autoalojado en el equipo que lo añadió. Elígelo solo si es este.
+
+settings.connection.sign_in_again:
+  en: Sign in again
+  es: Volver a iniciar sesión
 
 settings.connection.sign_in:
   en: Sign in with Companion

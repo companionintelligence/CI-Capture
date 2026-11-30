@@ -45,6 +45,15 @@ tray.state_device_pending:
   en: "⚠︎ Finishing device setup"
   es: "⚠︎ Terminando el dispositivo"
 
+# The sign-in token ran out and Memory refuses uploads until the next sign-in.
+tray.state_sign_in_expired:
+  en: "⚠︎ Sign in again: uploads paused"
+  es: "⚠︎ Vuelve a iniciar sesión: envíos en pausa"
+
+tray.sign_in_again:
+  en: Sign in again…
+  es: Volver a iniciar sesión…
+
 tray.state_permissions_needed:
   en: "⚠︎ Permissions needed"
   es: "⚠︎ Faltan permisos"
@@ -337,6 +346,40 @@ tray.discovery.unauthorized:
 tray.discovery.error:
   en: Signed in. Add your Companion Memory server in Settings.
   es: Sesión iniciada. Añade tu servidor de Companion Memory en Ajustes.
+
+tray.discovery.self_hosted:
+  en: Your account has a self-hosted Companion Memory. To use it, choose it in Settings → Connection.
+  es: "Tu cuenta tiene un Companion Memory autoalojado. Para usarlo, elígelo en Ajustes → Conexión."
+
+# --- Self-hosted Companion Memory -----------------------------------------
+
+tray.self_hosted.connected:
+  en: Saving to your self-hosted Companion Memory at %{url}.
+  es: Guardando en tu Companion Memory autoalojado en %{url}.
+
+tray.self_hosted.no_key:
+  en: "Connected to %{url}, but it gave Capture no key (%{reason}). Uploads stop in about an hour unless it does."
+  es: "Conectado a %{url}, pero no entregó una clave a Capture (%{reason}). Los envíos se detendrán en una hora más o menos si no lo hace."
+
+tray.self_hosted.rejected:
+  en: "%{url} didn't accept this sign-in. Add that Memory to your Companion account from its own settings, make sure it is up to date, then choose it again."
+  es: "%{url} no aceptó este inicio de sesión. Añade ese Memory a tu cuenta de Companion desde sus propios ajustes, comprueba que esté actualizado y vuelve a elegirlo."
+
+tray.self_hosted.not_addressed:
+  en: "Your portal wouldn't sign you in to %{url}, so nothing was sent there."
+  es: "Tu portal no permitió iniciar sesión en %{url}, así que no se envió nada allí."
+
+tray.self_hosted.refused:
+  en: "Your portal no longer signs you in to %{url}. Choose a Memory in Settings → Connection."
+  es: "Tu portal ya no inicia sesión en %{url}. Elige un Memory en Ajustes → Conexión."
+
+tray.self_hosted.refused_key_kept:
+  en: "Your portal no longer signs you in to %{url}. Uploads still use the key it gave Capture; to move, choose a Memory in Settings → Connection."
+  es: "Tu portal ya no inicia sesión en %{url}. Los envíos siguen usando la clave que entregó a Capture; para cambiar, elige un Memory en Ajustes → Conexión."
+
+tray.self_hosted.changed_meanwhile:
+  en: Your Memory changed while you were signing in, so nothing was saved. Sign in again.
+  es: Tu Memory cambió mientras iniciabas sesión, así que no se guardó nada. Inicia sesión de nuevo.
 
 # --- Scriptable entry points ----------------------------------------------
 #

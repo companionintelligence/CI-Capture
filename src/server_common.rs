@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result};
 use reqwest::{RequestBuilder, Url};
@@ -93,6 +94,43 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     }
 
     Ok(url.to_string())
+}
+
+/// A self-hosted Memory's address as Portal stores it, or `None` when it breaks
+/// Portal's rules: an origin only (no user info, path, query or fragment),
+/// `https` for a DNS name, `http` or `https` on loopback, no other IP address,
+/// and never the Portal at `portal_url` itself.
+///
+/// Returned as [`normalize_server_url`] would write it, so the same address
+/// compares equal however it arrived.
+pub fn self_hosted_origin(raw: &str, portal_url: &str) -> Option<String> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    // `host_str` is canonical: lower-cased, every IPv4 spelling dotted, IPv6
+    // bracketed.
+    let host = url.host_str()?;
+    let loopback = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) if ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST => true,
+        Ok(_) => return None,
+        Err(_) => host == "localhost",
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        _ => return None,
+    }
+    let address = |u: &Url| (u.host_str().map(str::to_owned), u.port_or_known_default());
+    if Url::parse(portal_url).is_ok_and(|portal| address(&portal) == address(&url)) {
+        return None;
+    }
+    Some(url.to_string())
 }
 
 /// The host portion of a scheme-less address (`core-1:8642/x` → `core-1`).
@@ -312,8 +350,56 @@ fn is_ci_server_api_key(token: &str) -> bool {
 mod tests {
     use super::{
         AuthCredential, Url, events_urls, graphql_urls, memory_url, normalize_server_url,
-        server_origin, upload_urls,
+        self_hosted_origin, server_origin, upload_urls,
     };
+
+    const PORTAL: &str = "https://hub.ci.computer";
+
+    #[test]
+    fn self_hosted_addresses_follow_portals_rules() {
+        for (raw, expected) in [
+            ("https://Memory.Example.com", "https://memory.example.com/"),
+            (
+                "https://memory.example.com:8443/",
+                "https://memory.example.com:8443/",
+            ),
+            (
+                "https://box.tail1234.ts.net",
+                "https://box.tail1234.ts.net/",
+            ),
+            ("http://127.0.0.1:62345", "http://127.0.0.1:62345/"),
+            ("http://localhost:3000", "http://localhost:3000/"),
+            ("http://[::1]:3000", "http://[::1]:3000/"),
+            ("https://localhost", "https://localhost/"),
+        ] {
+            assert_eq!(
+                self_hosted_origin(raw, PORTAL).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+            // The same shape as a typed or Hub-discovered address.
+            assert_eq!(normalize_server_url(expected).unwrap(), expected);
+        }
+
+        for raw in [
+            "",
+            "memory.example.com",
+            "http://memory.example.com",
+            "http://core-1:8642",
+            "https://192.168.1.20",
+            "http://127.0.0.2:3000",
+            "https://[fe80::1]",
+            "https://user@memory.example.com",
+            "https://user:pw@memory.example.com",
+            "https://memory.example.com/memory",
+            "https://memory.example.com/?x=1",
+            "https://memory.example.com/#x",
+            "ftp://memory.example.com",
+            "https://hub.ci.computer",
+        ] {
+            assert_eq!(self_hosted_origin(raw, PORTAL), None, "{raw:?}");
+        }
+    }
 
     #[test]
     fn detects_ci_server_api_key_shape() {
