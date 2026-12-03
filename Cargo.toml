@@ -184,3 +184,10 @@ info-plist-path = "packaging/macos/Info.plist"
 [package.metadata.packager.nsis]
 # Per-user install so no admin elevation is needed.
 installer-mode = "currentUser"
+
+# screenshots 0.8.10 (the last release; its author moved on to xcap) relies on the never type falling
+# back to `()` in two D-Bus calls, which Rust 1.100 no longer does (rust-lang/rust#148922), so it
+# stopped compiling on Linux. vendor/screenshots is that release with those two calls annotated as
+# returning `()`, the type older compilers inferred. See vendor/screenshots/PATCHED.md.
+[patch.crates-io]
+screenshots = { path = "vendor/screenshots" }
