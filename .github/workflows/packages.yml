@@ -1,10 +1,14 @@
 name: Packages
 
-# Builds the Linux container image and publishes it to GitHub Packages
-# (ghcr.io/companionintelligence/ci-capture) on pushes to main, on version
-# tags, and on manual dispatch. Pull requests build the image but don't push.
-# Version tags must publish automatically so the GHCR image always matches the
-# desktop release built by release.yml from the same tag.
+# Builds the Linux container image for GitHub Packages
+# (ghcr.io/companionintelligence/ci-capture). A manual run only builds it unless
+# publish is ticked; release.yml calls this with publish for a production release
+# with dry_run unticked and publish_packages ticked, so the image matches the
+# desktop release of the same tag. The push and pull request triggers are gated;
+# restored, pushes to main and version tags publish and pull requests only build.
+# A workflow that calls this one pushes only if it passes publish, whatever
+# started it: in a called run github.event_name is the caller's, so the push rule
+# also asks that the running workflow file is this one.
 
 # >>> ci-local:gated original triggers below, restore with `ci-local restore`
 # on:
@@ -13,22 +17,50 @@ name: Packages
 #     tags: ['v*']
 #   pull_request:
 #   workflow_dispatch:
+#     inputs:
+#       publish:
+#         description: 'Push the image to ghcr.io (off = dry run that only builds it)'
+#         required: false
+#         default: false
+#         type: boolean
+#   workflow_call:
+#     inputs:
+#       publish:
+#         required: false
+#         default: false
+#         type: boolean
 # <<< ci-local:gated
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Push the image to ghcr.io (off = dry run that only builds it)'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      publish:
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
   packages: write
 
+# Publishing runs have a group of their own, so a build-only run cannot cancel one.
 concurrency:
-  group: packages-${{ github.ref }}
+  group: packages-${{ github.ref }}-${{ (inputs.publish == true || (github.event_name == 'push' && contains(github.workflow_ref, '/.github/workflows/packages.yml@'))) && 'publish' || 'build' }}
   cancel-in-progress: true
 
 jobs:
   container:
     name: container image (ghcr.io)
     runs-on: ubuntu-latest
+    env:
+      # The same condition as in the concurrency group above.
+      PUBLISH: ${{ (inputs.publish == true || (github.event_name == 'push' && contains(github.workflow_ref, '/.github/workflows/packages.yml@'))) && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,7 +68,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: env.PUBLISH == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -61,8 +93,12 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Say why nothing was pushed
+        if: env.PUBLISH != 'true'
+        run: echo "::notice::Dry run. The image was built and not pushed, because publish is off."

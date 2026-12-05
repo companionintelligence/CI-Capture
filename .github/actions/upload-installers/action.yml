@@ -1,0 +1,34 @@
+name: Upload installers
+description: Collect the finished installers from dist/ and keep them as a workflow artifact.
+
+inputs:
+  name:
+    description: Artifact name. Only companion-capture-* artifacts are published.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Collect release artifacts
+      shell: bash
+      run: |
+        mkdir -p release-artifacts
+        # cargo-packager writes every finished installer (.dmg, .deb,
+        # .AppImage, -setup.exe, the pacman .tar.gz + PKGBUILD) directly
+        # into dist/ and keeps its scratch tree under dist/.cargo-packager/
+        # (the deb staging dir with control.tar.gz / data.tar.gz, the
+        # .AppDir, ...). A recursive find used to sweep those internals into
+        # the GitHub Release as if they were installers, so match only the
+        # top level of dist/. The name list itself is unchanged.
+        find dist -maxdepth 1 -type f \
+          \( -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.exe' -o -name '*.msi' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.pkg.tar.*' -o -name 'PKGBUILD' \) \
+          -exec cp {} release-artifacts/ \;
+        ls -lh release-artifacts
+
+    - name: Upload release artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        retention-days: 7
+        name: ${{ inputs.name }}
+        path: release-artifacts/*
+        if-no-files-found: error

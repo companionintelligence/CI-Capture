@@ -21,6 +21,8 @@ R2_PREFIX="${R2_PREFIX%/}"
 VERSION="${RELEASE_TAG}"
 SEMVER="${VERSION#v}"
 DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
 
 upload() {
   wrangler r2 object put --remote "${R2_BUCKET}/${R2_PREFIX}/$1" --file "$2"
@@ -48,17 +50,29 @@ done
 for f in artifacts/companion-capture-linux-x64/*.AppImage; do
   [ -f "$f" ] && upload "${VERSION}/linux/appimage/x64/$(basename "$f")" "$f"
 done
-for f in artifacts/companion-capture-linux-x64/*.pkg.tar.*; do
+# The Arch package as cargo-packager writes it: a tarball and the PKGBUILD that builds from it.
+for f in artifacts/companion-capture-linux-x64/*_x86_64.tar.gz artifacts/companion-capture-linux-x64/PKGBUILD; do
   [ -f "$f" ] && upload "${VERSION}/linux/pacman/x64/$(basename "$f")" "$f"
 done
 
-export VERSION SEMVER DATE DOWNLOAD_BASE_URL R2_PREFIX
+# ARM64: present only when the release was run with publish_arm64
+for f in artifacts/companion-capture-windows-arm64/*.exe; do
+  [ -f "$f" ] && upload "${VERSION}/windows/arm64/$(basename "$f")" "$f"
+done
+for f in artifacts/companion-capture-linux-arm64/*.deb; do
+  [ -f "$f" ] && upload "${VERSION}/linux/deb/arm64/$(basename "$f")" "$f"
+done
+for f in artifacts/companion-capture-linux-arm64/*.AppImage; do
+  [ -f "$f" ] && upload "${VERSION}/linux/appimage/arm64/$(basename "$f")" "$f"
+done
+
+export VERSION SEMVER DATE DOWNLOAD_BASE_URL R2_PREFIX OUT
 node <<'NODE'
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const { VERSION, SEMVER, DATE, DOWNLOAD_BASE_URL, R2_PREFIX } = process.env;
+const { VERSION, SEMVER, DATE, DOWNLOAD_BASE_URL, R2_PREFIX, OUT } = process.env;
 const manifest = {
   // Frozen wire value — consumers key off this, so it did NOT change with the
   // Companion Capture rename. Same reasoning as R2_PREFIX=applet above.
@@ -72,7 +86,9 @@ const mappings = [
   ['macos-aarch64', 'companion-capture-macos-arm64', { dmg: '.dmg' }, 'macos/arm'],
   ['macos-x86_64', 'companion-capture-macos-intel', { dmg: '.dmg' }, 'macos/intel'],
   ['windows-x86_64', 'companion-capture-windows-x64', { exe: '.exe' }, 'windows/x64'],
+  ['windows-aarch64', 'companion-capture-windows-arm64', { exe: '.exe' }, 'windows/arm64'],
   ['linux-x86_64', 'companion-capture-linux-x64', { deb: '.deb', appimage: '.AppImage' }, null],
+  ['linux-aarch64', 'companion-capture-linux-arm64', { deb: '.deb', appimage: '.AppImage' }, null],
 ];
 
 for (const [platform, artifactDir, formats, fixedR2Path] of mappings) {
@@ -88,22 +104,26 @@ for (const [platform, artifactDir, formats, fixedR2Path] of mappings) {
     const sha256 = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
     const encodedFile = encodeURIComponent(file);
     let r2Path = fixedR2Path;
-    if (!r2Path) r2Path = fmt === 'deb' ? 'linux/deb/x64' : 'linux/appimage/x64';
+    if (!r2Path) r2Path = `linux/${fmt}/${platform.endsWith('aarch64') ? 'arm64' : 'x64'}`;
     platformData[fmt] = {
       url: `${DOWNLOAD_BASE_URL}/${R2_PREFIX}/${VERSION}/${r2Path}/${encodedFile}`,
       size: stat.size,
       sha256,
     };
   }
-  // Linux pacman package (*.pkg.tar.*) isn't a fixed extension, so match separately.
+  // The Arch package is two files in one folder: the tarball and its PKGBUILD.
   if (platform === 'linux-x86_64') {
-    const pkgFile = files.find((f) => /\.pkg\.tar\.[a-z0-9]+$/i.test(f));
-    if (pkgFile) {
-      const filePath = path.join(dir, pkgFile);
+    const arch = {
+      pacman: files.find((f) => f.endsWith('_x86_64.tar.gz')),
+      pkgbuild: files.find((f) => f === 'PKGBUILD'),
+    };
+    for (const [key, file] of Object.entries(arch)) {
+      if (!file) continue;
+      const filePath = path.join(dir, file);
       const stat = fs.statSync(filePath);
       const sha256 = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-      platformData.pacman = {
-        url: `${DOWNLOAD_BASE_URL}/${R2_PREFIX}/${VERSION}/linux/pacman/x64/${encodeURIComponent(pkgFile)}`,
+      platformData[key] = {
+        url: `${DOWNLOAD_BASE_URL}/${R2_PREFIX}/${VERSION}/linux/pacman/x64/${encodeURIComponent(file)}`,
         size: stat.size,
         sha256,
       };
@@ -114,13 +134,13 @@ for (const [platform, artifactDir, formats, fixedR2Path] of mappings) {
   }
 }
 
-fs.writeFileSync('/tmp/applet-manifest.json', JSON.stringify(manifest, null, 2));
+fs.writeFileSync(path.join(OUT, 'manifest.json'), JSON.stringify(manifest, null, 2));
 console.log(JSON.stringify(manifest, null, 2));
 NODE
 
-wrangler r2 object put --remote "${R2_BUCKET}/${R2_PREFIX}/${VERSION}/manifest.json" --file /tmp/applet-manifest.json
+upload "${VERSION}/manifest.json" "$OUT/manifest.json"
 
-echo "{\"version\":\"${VERSION}\",\"date\":\"${DATE}\"}" > /tmp/applet-latest.json
-wrangler r2 object put --remote "${R2_BUCKET}/${R2_PREFIX}/latest.json" --file /tmp/applet-latest.json
+echo "{\"version\":\"${VERSION}\",\"date\":\"${DATE}\"}" >"$OUT/latest.json"
+upload "latest.json" "$OUT/latest.json"
 
 echo "Done. Feed: ${DOWNLOAD_BASE_URL}/${R2_PREFIX}/latest.json"

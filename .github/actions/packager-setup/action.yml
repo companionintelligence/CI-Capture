@@ -1,0 +1,61 @@
+name: Set up cargo-packager
+description: Rust for one target, its build cache, the system libraries and cargo-packager. For Desktop Release's build and preview jobs.
+
+inputs:
+  target:
+    description: Rust target triple
+    required: true
+  cargo-packager-version:
+    description: cargo-packager version to install
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.target }}
+
+    # Keyed by target: two entries can share a runner OS (Windows x64 and ARM64).
+    - name: Cache cargo build
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ inputs.target }}
+
+    - name: Install Linux dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          libgtk-3-dev libxdo-dev libayatana-appindicator3-dev \
+          libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev \
+          libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+          libfuse2
+
+    - name: Install cargo-packager
+      shell: bash
+      env:
+        CARGO_PACKAGER_VERSION: ${{ inputs.cargo-packager-version }}
+      run: cargo install cargo-packager --version "$CARGO_PACKAGER_VERSION" --locked
+
+    # cargo-packager 0.11.8 (the latest release) downloads AppRun into its tools cache and sets it
+    # to 0o764, so the copy in the AppDir is 0744. The appimagetool inside
+    # linuxdeploy-plugin-appimage, which cargo-packager fetches from that plugin's "continuous"
+    # release, has refused an AppRun that other users can't execute since its 2026-11-06 build:
+    # "found 1 ERROR(S) in the AppDir ... AppRun ... has mode 0744". cargo-packager skips both the
+    # download and the chmod when the file is already in the cache, so put it there first,
+    # executable by everyone.
+    - name: Put AppRun in cargo-packager's cache, executable by everyone
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        arch="$(uname -m)"
+        dir="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+        mkdir -p "$dir"
+        curl -fsSL --retry 3 -o "$dir/AppRun-$arch" \
+          "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
+        chmod 0755 "$dir/AppRun-$arch"
+        ls -l "$dir/AppRun-$arch"

@@ -17,6 +17,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  release-scripts:
+    name: release scripts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the release workflows and scripts
+        run: .github/scripts/tests/run.sh
+
   build-test:
     name: build & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

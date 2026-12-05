@@ -494,7 +494,8 @@ stops leaking and that `src/main.rs:88:17`, `/api/v1/events`, `and/or` and
 ## 8. Release wiring
 
 `.github/workflows/release.yml` passes `secrets.SENTRY_DSN` to the **Build
-installers** step as an environment variable, alongside `CARGO_BUILD_TARGET`.
+installers** step as an environment variable, alongside `CARGO_BUILD_TARGET`, in
+publishing runs: a dry run, which is the default, and the ARM64 previews get none.
 It is optional in the same sense as the signing secrets: `SENTRY_CONFIGURED`
 reports its presence, a missing secret emits a `::notice::` rather than failing
 the job, and the resulting installers simply have crash reporting compiled out.

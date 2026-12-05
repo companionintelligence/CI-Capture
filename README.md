@@ -225,16 +225,20 @@ cargo test                             # unit + e2e suite
 cargo test --features rich-extractors  # + HTML/EML/EPUB extractors
 ```
 
-Every push and PR is built and tested on **macOS, Linux, and Windows** by [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) builds and tests on **macOS, Linux, and Windows**. It runs only when started by hand (`gh workflow run ci.yml --ref <branch>`): pushes and pull requests do not start it.
 
 ### Build & release with GitHub Actions
 
 CI-Capture builds installers the same way CI-Hub does — per-OS runners,
 `cargo-packager`, signing/notarization, and `dev`/`production` channels. The
 **Desktop Release** workflow ([`release.yml`](.github/workflows/release.yml))
-produces `.dmg` (macOS arm64 + Intel), `-setup.exe` (Windows), and
-`.deb` / `.AppImage` / Arch packages (Linux), attached to a GitHub Release with
-`latest.json`, `SHA256SUMS`, and provenance attestations.
+produces `.dmg` (macOS arm64 + Intel), `-setup.exe` (Windows x64), and
+`.deb` / `.AppImage` / Arch packages (Linux x86_64). A run is a
+[dry run](docs/RELEASING.md#dry-runs), which keeps them as workflow artifacts and
+publishes nothing, unless `dry_run` is unticked. A publishing run attaches them to
+a GitHub Release with `latest.json` and `SHA256SUMS` and uploads them to the
+download feed. Linux and Windows ARM64 installers are built too, and join the
+release only with `publish_arm64`.
 
 **Quick paths:**
 
@@ -242,12 +246,21 @@ produces `.dmg` (macOS arm64 + Intel), `-setup.exe` (Windows), and
 # Dev build (no secrets; installers for all OSes off any branch):
 #   1. set Cargo.toml  version = "0.1.0-dev.1"  and commit
 #   2. Actions → Desktop Release → Run workflow →
-#      tag: v0.1.0-dev.1 · prerelease: true · environment: dev · platforms: all
+#      tag: v0.1.0-dev.1 · dry_run: on · prerelease: true · environment: dev · platforms: all
+#   The installers are the run's artifacts.
 
-# Production release (signed + notarized; requires signing secrets):
-#   set Cargo.toml  version = "0.1.0"  and commit, then:
-git tag v0.1.0 && git push origin v0.1.0
+# Production release (signed + notarized; requires signing secrets). Replace X.Y.Z
+# with the new version, one that has no tag yet:
+#   set Cargo.toml  version = "X.Y.Z"  and commit, then tag and run from the tag:
+git tag vX.Y.Z && git push origin vX.Y.Z
+gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z -f environment=production -f prerelease=false -f dry_run=false
 ```
+
+By default a published production release of all platforms only dry-runs the
+Homebrew and Scoop manifests, and does not build the container image. With
+`publish_packages=true` it opens pull requests on the tap and the bucket and
+pushes the image; see
+[Package managers](docs/RELEASING.md#package-managers-and-the-container-image).
 
 > The preflight requires `Cargo.toml`'s `version` to match the tag **exactly**,
 > including any `-dev.N` suffix. Dev tags must be prereleases (contain a `-`).

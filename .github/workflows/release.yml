@@ -1,17 +1,39 @@
 name: Desktop Release
 
 # Builds native desktop installers with cargo-packager and publishes them to a
-# GitHub Release. The GHCR container image is intentionally handled separately
-# by packages.yml; this workflow is for signed end-user desktop downloads.
+# GitHub Release and R2.
+#
+# A manual run is a dry run unless dry_run is unticked. It builds and signs the
+# installers as a publishing run does and keeps them as artifacts of the run, but
+# creates no release or tag, uploads nothing to R2, calls neither of the workflows
+# below and gives no step SENTRY_DSN, the GPG key, the R2 credentials or the
+# package-manager token. The commented-out triggers below take the same inputs:
+# restored, a manual run is still a dry run unless dry_run is unticked, and a
+# pushed tag publishes.
+#
+# The GHCR container image (packages.yml) and the Homebrew and Scoop manifests
+# (publish-package-managers.yml) are separate workflows, which a publishing
+# production run calls once the release exists. By default the manifests are a
+# dry run and no image is built; publish_packages opens pull requests on the tap
+# and the bucket and pushes the image.
+#
+# Linux and Windows ARM64 are built whenever their OS is selected. Without
+# publish_arm64 they are previews: unsigned workflow artifacts that stay out of
+# the release, built by a job of their own that nothing waits for.
 
 # >>> ci-local:gated original triggers below, restore with `ci-local restore`
 # on:
 #   workflow_dispatch:
 #     inputs:
 #       tag:
-#         description: 'Release tag (e.g. v0.1.0)'
+#         description: 'Release tag (e.g. vX.Y.Z)'
 #         required: true
 #         type: string
+#       dry_run:
+#         description: 'Only build and keep the installers: no release or tag, uploads nothing to a release or R2, no pull requests or image (untick to publish)'
+#         required: false
+#         default: true
+#         type: boolean
 #       prerelease:
 #         description: 'Mark as pre-release'
 #         required: false
@@ -35,6 +57,16 @@ name: Desktop Release
 #           - macos-only
 #           - linux-only
 #           - windows-only
+#       publish_arm64:
+#         description: 'Sign the Linux and Windows ARM64 installers and attach them to the release (off = preview artifacts only)'
+#         required: false
+#         default: false
+#         type: boolean
+#       publish_packages:
+#         description: 'Production only, not in a dry run: open Homebrew and Scoop pull requests and push the ghcr.io image (off = manifests dry run, no image)'
+#         required: false
+#         default: false
+#         type: boolean
 #   push:
 #     tags:
 #       - 'v*'
@@ -43,9 +75,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. vX.Y.Z)'
         required: true
         type: string
+      dry_run:
+        description: 'Only build and keep the installers: no release or tag, uploads nothing to a release or R2, no pull requests or image (untick to publish)'
+        required: false
+        default: true
+        type: boolean
       prerelease:
         description: 'Mark as pre-release'
         required: false
@@ -69,17 +106,28 @@ on:
           - macos-only
           - linux-only
           - windows-only
+      publish_arm64:
+        description: 'Sign the Linux and Windows ARM64 installers and attach them to the release (off = preview artifacts only)'
+        required: false
+        default: false
+        type: boolean
+      publish_packages:
+        description: 'Production only, not in a dry run: open Homebrew and Scoop pull requests and push the ghcr.io image (off = manifests dry run, no image)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
-  id-token: write
+  # Read-only unless a job asks for more.
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_PACKAGER_VERSION: 0.11.8
 
 concurrency:
-  group: desktop-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  # Dry runs queue apart, so one never holds back or displaces a run that publishes the same tag.
+  group: desktop-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}-${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) != 'false' && 'dry-run' || 'publish' }}
   cancel-in-progress: false
 
 jobs:
@@ -92,7 +140,10 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       environment: ${{ steps.meta.outputs.environment }}
       platforms: ${{ steps.meta.outputs.platforms }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
       matrix: ${{ steps.meta.outputs.matrix }}
+      preview_matrix: ${{ steps.meta.outputs.preview_matrix }}
+      has_previews: ${{ steps.meta.outputs.has_previews }}
     steps:
       - name: Resolve metadata
         id: meta
@@ -103,18 +154,31 @@ jobs:
           DISPATCH_PRERELEASE: ${{ inputs.prerelease }}
           DISPATCH_ENVIRONMENT: ${{ inputs.environment }}
           DISPATCH_PLATFORMS: ${{ inputs.platforms }}
+          DISPATCH_DRY_RUN: ${{ inputs.dry_run }}
+          DISPATCH_PUBLISH_ARM64: ${{ inputs.publish_arm64 }}
+          DISPATCH_PUBLISH_PACKAGES: ${{ inputs.publish_packages }}
           REF_NAME: ${{ github.ref_name }}
           GITHUB_REF_FOR_RELEASE: ${{ github.ref }}
         run: |
+          publish_arm64="false"
+          publish_packages="false"
+          if [ "${DISPATCH_PUBLISH_ARM64:-}" = "true" ]; then publish_arm64="true"; fi
+          if [ "${DISPATCH_PUBLISH_PACKAGES:-}" = "true" ]; then publish_packages="true"; fi
+
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             tag="$DISPATCH_TAG"
             prerelease="$DISPATCH_PRERELEASE"
             environment="$DISPATCH_ENVIRONMENT"
             platforms="$DISPATCH_PLATFORMS"
+            # A manual run publishes only with dry_run unticked: anything but "false" is a dry run.
+            dry_run="true"
+            if [ "${DISPATCH_DRY_RUN:-}" = "false" ]; then dry_run="false"; fi
           else
             tag="$REF_NAME"
             environment="production"
             platforms="all"
+            # A pushed tag, where that trigger is restored, publishes.
+            dry_run="false"
             if [[ "$tag" == *"-"* ]]; then
               prerelease="true"
             else
@@ -124,7 +188,7 @@ jobs:
 
           version="${tag#v}"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Release tag must be semver-like, for example v0.1.0 or v0.1.0-beta.1"
+            echo "::error::Release tag must be semver-like: vX.Y.Z or vX.Y.Z-beta.1, with numbers for X, Y and Z"
             exit 1
           fi
 
@@ -149,27 +213,55 @@ jobs:
             echo "prerelease=$prerelease"
             echo "environment=$environment"
             echo "platforms=$platforms"
+            echo "dry_run=$dry_run"
           } >> "$GITHUB_OUTPUT"
 
+          macos_arm64='{"os":"macos-latest","label":"macOS (Apple Silicon)","artifact":"macos-arm64","target":"aarch64-apple-darwin","formats":"dmg"}'
+          macos_intel='{"os":"macos-latest","label":"macOS (Intel)","artifact":"macos-intel","target":"x86_64-apple-darwin","formats":"dmg"}'
+          linux_x64='{"os":"ubuntu-22.04","label":"Linux (x86_64)","artifact":"linux-x64","target":"x86_64-unknown-linux-gnu","formats":"deb,appimage,pacman"}'
+          # No pacman package for Linux ARM64: cargo-packager calls its recipe PKGBUILD for every
+          # architecture, which the release job rejects as a duplicate, and Arch Linux is x86_64 only.
+          linux_arm64='{"os":"ubuntu-22.04-arm","label":"Linux (ARM64)","artifact":"linux-arm64","target":"aarch64-unknown-linux-gnu","formats":"deb,appimage","arm64":true}'
+          windows_x64='{"os":"windows-latest","label":"Windows (x86_64)","artifact":"windows-x64","target":"x86_64-pc-windows-msvc","formats":"nsis"}'
+          # Cross-built on the x64 runner: azure/artifact-signing-action does not support Windows ARM
+          # runners, and the x64 image has the ARM64 MSVC tools and the clang that ring needs.
+          windows_arm64='{"os":"windows-latest","label":"Windows (ARM64)","artifact":"windows-arm64","target":"aarch64-pc-windows-msvc","formats":"nsis","arm64":true}'
+
           case "$platforms" in
-            all)
-              matrix='{"include":[{"os":"macos-latest","label":"macOS (Apple Silicon)","artifact":"macos-arm64","target":"aarch64-apple-darwin","formats":"dmg"},{"os":"macos-latest","label":"macOS (Intel)","artifact":"macos-intel","target":"x86_64-apple-darwin","formats":"dmg"},{"os":"ubuntu-22.04","label":"Linux (x86_64)","artifact":"linux-x64","target":"x86_64-unknown-linux-gnu","formats":"deb,appimage,pacman"},{"os":"windows-latest","label":"Windows (x86_64)","artifact":"windows-x64","target":"x86_64-pc-windows-msvc","formats":"nsis"}]}'
-              ;;
-            macos-only)
-              matrix='{"include":[{"os":"macos-latest","label":"macOS (Apple Silicon)","artifact":"macos-arm64","target":"aarch64-apple-darwin","formats":"dmg"},{"os":"macos-latest","label":"macOS (Intel)","artifact":"macos-intel","target":"x86_64-apple-darwin","formats":"dmg"}]}'
-              ;;
-            linux-only)
-              matrix='{"include":[{"os":"ubuntu-22.04","label":"Linux (x86_64)","artifact":"linux-x64","target":"x86_64-unknown-linux-gnu","formats":"deb,appimage,pacman"}]}'
-              ;;
-            windows-only)
-              matrix='{"include":[{"os":"windows-latest","label":"Windows (x86_64)","artifact":"windows-x64","target":"x86_64-pc-windows-msvc","formats":"nsis"}]}'
-              ;;
+            all) selected=("$macos_arm64" "$macos_intel" "$linux_x64" "$linux_arm64" "$windows_x64" "$windows_arm64") ;;
+            macos-only) selected=("$macos_arm64" "$macos_intel") ;;
+            linux-only) selected=("$linux_x64" "$linux_arm64") ;;
+            windows-only) selected=("$windows_x64" "$windows_arm64") ;;
             *)
               echo "::error::Unsupported platforms value: $platforms"
               exit 1
               ;;
           esac
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          # Without publish_arm64 the ARM64 legs go to the preview job instead of the build job.
+          legs="$(printf '%s\n' "${selected[@]}" | jq -cs .)"
+          matrix="$(jq -c --argjson publish "$publish_arm64" \
+            '{include: map(select($publish or .arm64 != true))}' <<< "$legs")"
+          preview_matrix="$(jq -c --argjson publish "$publish_arm64" \
+            '{include: map(select(($publish | not) and .arm64 == true))}' <<< "$legs")"
+          {
+            echo "matrix=$matrix"
+            echo "preview_matrix=$preview_matrix"
+            echo "has_previews=$(jq -r '.include | length > 0' <<< "$preview_matrix")"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$publish_packages" = "true" ]; then
+            if [ "$dry_run" = "true" ]; then
+              echo "::warning::publish_packages is ignored in a dry run."
+            elif [ "$environment" != "production" ]; then
+              echo "::warning::publish_packages is ignored: only production releases go to the package managers and ghcr.io."
+            elif [ "$platforms" != "all" ]; then
+              echo "::warning::The Homebrew tap and Scoop bucket need platforms=all; this run publishes only the ghcr.io image."
+            fi
+          fi
+
+          if [ "$dry_run" = "true" ]; then
+            echo "::notice::Dry run of $tag. The installers are kept as artifacts of this run and nothing is published. To publish, run again with dry_run unticked."
+          fi
 
   preflight:
     name: Preflight
@@ -227,7 +319,8 @@ jobs:
       APPLE_SIGNING_CONFIGURED: ${{ secrets.APPLE_CERTIFICATE != '' && 'true' || 'false' }}
       APPLE_NOTARIZATION_CONFIGURED: ${{ secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' && 'true' || 'false' }}
       WINDOWS_SIGNING_CONFIGURED: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SUBSCRIPTION_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_CERTIFICATE_PROFILE != '' && 'true' || 'false' }}
-      SENTRY_CONFIGURED: ${{ secrets.SENTRY_DSN != '' && 'true' || 'false' }}
+      # A dry run is not given SENTRY_DSN.
+      SENTRY_CONFIGURED: ${{ needs.release-metadata.outputs.dry_run == 'false' && secrets.SENTRY_DSN != '' && 'true' || 'false' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.release-metadata.outputs.matrix) }}
@@ -235,13 +328,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Rust and cargo-packager
+        uses: ./.github/actions/packager-setup
         with:
-          targets: ${{ matrix.target }}
+          target: ${{ matrix.target }}
+          cargo-packager-version: ${{ env.CARGO_PACKAGER_VERSION }}
 
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+      - name: Report code-signing configuration
+        shell: bash
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ] && [ "$APPLE_SIGNING_CONFIGURED" != "true" ]; then
+            echo "::notice::$LABEL is ad-hoc signed and not notarized: APPLE_CERTIFICATE is not set."
+          elif [ "$RUNNER_OS" = "Windows" ] && [ "$WINDOWS_SIGNING_CONFIGURED" != "true" ]; then
+            echo "::notice::$LABEL is unsigned: the Azure Artifact Signing secrets are not all set."
+          fi
 
       - name: Validate production signing configuration
         if: needs.release-metadata.outputs.environment == 'production'
@@ -258,20 +360,6 @@ jobs:
             echo "::error::Production Windows releases require Azure Artifact Signing secrets."
             exit 1
           fi
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libgtk-3-dev libxdo-dev libayatana-appindicator3-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libfuse2
-
-      - name: Install cargo-packager
-        shell: bash
-        run: cargo install cargo-packager --version "$CARGO_PACKAGER_VERSION" --locked
 
       # -- macOS code signing -------------------------------------------------
       - name: Import Apple certificate
@@ -394,49 +482,34 @@ jobs:
       # the build, it just yields installers with crash reporting compiled out.
       - name: Report crash-reporting configuration
         shell: bash
+        env:
+          DRY_RUN: ${{ needs.release-metadata.outputs.dry_run }}
+          RELEASE_ENVIRONMENT: ${{ needs.release-metadata.outputs.environment }}
         run: |
-          environment="${{ needs.release-metadata.outputs.environment }}"
-          if [ "$SENTRY_CONFIGURED" = "true" ]; then
-            echo "SENTRY_DSN is configured for '$environment'; crash reporting will be compiled in and on by default."
+          if [ "$DRY_RUN" != "false" ]; then
+            echo "::notice::Dry run: the build is not given SENTRY_DSN, so these installers have crash reporting compiled out."
+          elif [ "$SENTRY_CONFIGURED" = "true" ]; then
+            echo "SENTRY_DSN is configured for '$RELEASE_ENVIRONMENT'; crash reporting will be compiled in and on by default."
             echo "Users turn it off in Settings; operators with CI_TELEMETRY=off or CI_LOCAL_ONLY=true in the app's environment."
           else
-            echo "::notice::SENTRY_DSN is not configured for '$environment'. Building with crash reporting compiled out - these installers send nothing whatever the Settings toggle says."
+            echo "::notice::SENTRY_DSN is not configured for '$RELEASE_ENVIRONMENT'. Building with crash reporting compiled out - these installers send nothing whatever the Settings toggle says."
           fi
-
-      # cargo-packager 0.11.8 (the latest release) downloads AppRun into its tools cache and sets it
-      # to 0o764, so the copy in the AppDir is 0744. The appimagetool inside
-      # linuxdeploy-plugin-appimage, which cargo-packager fetches from that plugin's "continuous"
-      # release, has refused an AppRun that other users can't execute since its 2026-11-06 build:
-      # "found 1 ERROR(S) in the AppDir ... AppRun ... has mode 0744". cargo-packager skips both the
-      # download and the chmod when the file is already in the cache, so put it there first,
-      # executable by everyone.
-      - name: Put AppRun in cargo-packager's cache, executable by everyone
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          arch="$(uname -m)"
-          dir="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
-          mkdir -p "$dir"
-          curl -fsSL --retry 3 -o "$dir/AppRun-$arch" \
-            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
-          chmod 0755 "$dir/AppRun-$arch"
-          ls -l "$dir/AppRun-$arch"
 
       - name: Build installers
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
           CARGO_BUILD_TARGET: ${{ matrix.target }}
+          FORMATS: ${{ matrix.formats }}
           # Read at compile time by `option_env!("SENTRY_DSN")` in
-          # src/telemetry.rs, so it has to be present for *this* step. When the
-          # environment has no such secret it expands to the empty string, which
-          # fails to parse as a DSN, so `telemetry::init` returns None and the
-          # binary has no endpoint to talk to. Deliberately absent locally: a
-          # developer's panic must not reach the shared project.
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          # src/telemetry.rs, so it has to be present for *this* step. In a dry
+          # run, and when the environment has no such secret, it expands to the
+          # empty string, which fails to parse as a DSN, so `telemetry::init`
+          # returns None and the binary has no endpoint to talk to. Deliberately
+          # absent locally: a developer's panic must not reach the shared project.
+          SENTRY_DSN: ${{ needs.release-metadata.outputs.dry_run == 'false' && secrets.SENTRY_DSN || '' }}
         run: |
-          cargo packager --release --target "${{ matrix.target }}" --formats "${{ matrix.formats }}" --out-dir dist --verbose
+          cargo packager --release --target "$CARGO_BUILD_TARGET" --formats "$FORMATS" --out-dir dist --verbose
 
       - name: Verify macOS signature
         if: runner.os == 'macOS' && env.APPLE_SIGNING_CONFIGURED == 'true'
@@ -543,33 +616,66 @@ jobs:
           exclude-azure-developer-cli-credential: true
           exclude-interactive-browser-credential: true
 
-      - name: Collect release artifacts
-        shell: bash
-        run: |
-          mkdir -p release-artifacts
-          # cargo-packager writes every finished installer (.dmg, .deb,
-          # .AppImage, -setup.exe, the pacman .tar.gz + PKGBUILD) directly
-          # into dist/ and keeps its scratch tree under dist/.cargo-packager/
-          # (the deb staging dir with control.tar.gz / data.tar.gz, the
-          # .AppDir, ...). A recursive find used to sweep those internals into
-          # the GitHub Release as if they were installers, so match only the
-          # top level of dist/. The name list itself is unchanged.
-          find dist -maxdepth 1 -type f \
-            \( -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.exe' -o -name '*.msi' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.pkg.tar.*' -o -name 'PKGBUILD' \) \
-            -exec cp {} release-artifacts/ \;
-          ls -lh release-artifacts
-
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+      - name: Collect and upload installers
+        uses: ./.github/actions/upload-installers
         with:
-          retention-days: 7
           name: companion-capture-${{ matrix.artifact }}
-          path: release-artifacts/*
-          if-no-files-found: error
 
+  # Linux and Windows ARM64 without publish_arm64: unsigned installers to try on real hardware. No job
+  # needs this one, so it cannot hold the release back. It runs outside the release environment, with a
+  # read-only token and without SENTRY_DSN.
+  preview:
+    name: Preview - ${{ matrix.label }}
+    needs: [release-metadata, preflight]
+    if: needs.release-metadata.outputs.has_previews == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # A preview that fails does not fail the run.
+    continue-on-error: true
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.release-metadata.outputs.preview_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust and cargo-packager
+        uses: ./.github/actions/packager-setup
+        with:
+          target: ${{ matrix.target }}
+          cargo-packager-version: ${{ env.CARGO_PACKAGER_VERSION }}
+
+      - name: Say what a preview is
+        shell: bash
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          echo "::notice::$LABEL is a preview: unsigned, without crash reporting and not attached to the release, because publish_arm64 is off."
+
+      - name: Build installers
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+          FORMATS: ${{ matrix.formats }}
+        run: |
+          cargo packager --release --target "$CARGO_BUILD_TARGET" --formats "$FORMATS" --out-dir dist --verbose
+
+      # The release and R2 jobs take only companion-capture-*, so a preview-* artifact is never published.
+      - name: Collect and upload installers
+        uses: ./.github/actions/upload-installers
+        with:
+          name: preview-companion-capture-${{ matrix.artifact }}
+
+  # This job and the ones after it publish. Each asks for dry_run to be false by its own condition.
   release:
     name: Publish GitHub Release
     needs: [release-metadata, build]
+    if: needs.release-metadata.outputs.dry_run == 'false'
     runs-on: ubuntu-latest
     environment: ${{ needs.release-metadata.outputs.environment }}
     permissions:
@@ -738,6 +844,8 @@ jobs:
             | **macOS (Intel)** | `.dmg` | Signed with Developer ID and notarized when Apple secrets are configured |
             | **Windows (x64)** | `-setup.exe` | Signed with Azure Artifact Signing when Azure signing secrets are configured |
             | **Linux (x86_64)** | `.deb`, `.AppImage`, Arch package | Checksummed; detached `.asc` signatures are attached when `LINUX_GPG_PRIVATE_KEY` is configured |
+            ${{ inputs.publish_arm64 && '| **Windows (ARM64)** | `-arm64-setup.exe` | Signed like the x64 installer |' || '' }}
+            ${{ inputs.publish_arm64 && '| **Linux (ARM64)** | `.deb`, `.AppImage` | Checksummed and `.asc` signed like x86_64 |' || '' }}
 
             ### Verification
 
@@ -763,6 +871,7 @@ jobs:
   upload-r2:
     name: Publish to R2
     needs: [release-metadata, release]
+    if: needs.release-metadata.outputs.dry_run == 'false'
     runs-on: ubuntu-latest
     environment: ${{ needs.release-metadata.outputs.environment }}
     steps:
@@ -788,3 +897,31 @@ jobs:
           R2_PREFIX: applet
           DOWNLOAD_BASE_URL: ${{ needs.release-metadata.outputs.environment == 'production' && 'https://dl.ci.computer' || 'https://dl-dev.ci.computer' }}
         run: ./.github/scripts/upload-desktop-r2.sh
+
+  # Homebrew and Scoop install from the GitHub Release, so this only waits for that. The manifests are
+  # only compared unless publish_packages is ticked, which opens a pull request on the tap and bucket.
+  package-managers:
+    name: Package managers
+    needs: [release-metadata, release]
+    if: needs.release-metadata.outputs.dry_run == 'false' && needs.release-metadata.outputs.environment == 'production' && needs.release-metadata.outputs.platforms == 'all'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-package-managers.yml
+    with:
+      tag: ${{ needs.release-metadata.outputs.tag }}
+      publish: ${{ inputs.publish_packages == true }}
+    secrets:
+      CI_PACKAGE_MANAGERS_TOKEN: ${{ secrets.CI_PACKAGE_MANAGERS_TOKEN }}
+
+  # The ghcr.io image of the same tag. packages.yml lost its tag trigger when Actions were gated to
+  # manual runs, so without this the image falls behind the desktop release.
+  container:
+    name: Container image
+    needs: [release-metadata, release]
+    if: needs.release-metadata.outputs.dry_run == 'false' && needs.release-metadata.outputs.environment == 'production' && inputs.publish_packages == true
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/packages.yml
+    with:
+      publish: true
