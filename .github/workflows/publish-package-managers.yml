@@ -1,0 +1,144 @@
+name: Publish package managers
+
+# Takes a published production Desktop Release to the Homebrew tap
+# (companionintelligence/homebrew-tap, Casks/companion-capture.rb) and the Scoop
+# bucket (companionintelligence/scoop-bucket, companion-capture.json) as pull
+# requests. Nothing here pushes to their default branches or merges. The
+# counterpart of Companion-Hub's publish-package-managers.yml, which pushes
+# directly.
+#
+# A dry run unless publish is ticked: the manifests are generated from the
+# release, checked, compared with what the tap and the bucket hold now, and kept
+# as the package-manifests artifact. Publishing opens a pull request in each
+# repository from bump/companion-capture-<version>, or updates the one already
+# open. It needs the CI_PACKAGE_MANAGERS_TOKEN secret (Contents and Pull
+# requests: read and write on both); without it a publishing run fails.
+#
+# Each file holds one version. An older version, or a prerelease in place of a
+# stable version, is refused unless allow_downgrade is ticked. Pushing over
+# commits of the bump branch that this workflow did not make, such as a
+# reviewer's fix, is refused unless allow_overwrite is ticked.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published production release tag (e.g. v0.2.0-alpha.10)'
+        required: true
+        type: string
+      publish:
+        description: 'Open pull requests on homebrew-tap and scoop-bucket (off = dry run)'
+        required: false
+        default: false
+        type: boolean
+      allow_downgrade:
+        description: 'Publish an older version, or a prerelease over a stable one (off = refuse)'
+        required: false
+        default: false
+        type: boolean
+      allow_overwrite:
+        description: 'Push over commits on the bump branch that this workflow did not make (off = refuse)'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      publish:
+        required: false
+        default: false
+        type: boolean
+      allow_downgrade:
+        required: false
+        default: false
+        type: boolean
+      allow_overwrite:
+        required: false
+        default: false
+        type: boolean
+    # The caller passes it by name, even when it is only a secret of the production environment.
+    # The publish job names that environment, and its value is the one used.
+    secrets:
+      CI_PACKAGE_MANAGERS_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  manifests:
+    name: Generate and compare manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Generate the cask and the Scoop manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: ./.github/scripts/update-package-manifests.sh "$RELEASE_TAG" package-manifests
+
+      # Reads the two public repositories without credentials.
+      - name: Compare with the tap and the bucket
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
+        run: ./.github/scripts/publish-package-managers.sh package-manifests "$RELEASE_TAG"
+
+      - name: Upload the manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-manifests
+          path: package-manifests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Say why nothing will be proposed
+        if: ${{ !inputs.publish }}
+        run: echo "::notice::Dry run. No pull request is opened on homebrew-tap or scoop-bucket, because publish is off."
+
+  publish:
+    name: Open pull requests on homebrew-tap and scoop-bucket
+    needs: manifests
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: capture-package-managers
+      cancel-in-progress: false
+    env:
+      TOKEN_CONFIGURED: ${{ secrets.CI_PACKAGE_MANAGERS_TOKEN != '' && 'true' || 'false' }}
+    steps:
+      # A run that was asked to publish and cannot must not look like one that did.
+      - name: Require the token
+        if: env.TOKEN_CONFIGURED != 'true'
+        run: |
+          echo "::error::Nothing was published: the CI_PACKAGE_MANAGERS_TOKEN secret is not set. It needs Contents and Pull requests read and write on homebrew-tap and scoop-bucket."
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: package-manifests
+          path: package-manifests
+
+      - name: Open or update the pull requests
+        env:
+          GH_TOKEN: ${{ secrets.CI_PACKAGE_MANAGERS_TOKEN }}
+          PUBLISH: 'true'
+          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: ./.github/scripts/publish-package-managers.sh package-manifests "$RELEASE_TAG"
