@@ -10,10 +10,9 @@
 //! programmatically, only a deep link to System Settings and the user
 //! manually adding Companion Capture, then relaunching it.
 //!
-//! **Fidelity gap:** `reader` does not yet decode `attributedBody`, so a
-//! message with no plain `text` reaches Memory with empty content. Attachment
-//! counts and reply/edit identifiers are preserved as metadata, but attachment
-//! bytes are not transferred by this lane. CI-Server's own importer handles
+//! The reader decodes supported `attributedBody` text and preserves group
+//! participants, attachment counts, and reply/edit identifiers. Attachment
+//! bytes are not transferred by this lane; CI-Server's own importer handles
 //! those richer media paths.
 
 pub mod attributed_body;
