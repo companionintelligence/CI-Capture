@@ -1,7 +1,7 @@
 //! `--import-imessage-once` — runs ONE real read-and-ingest pass against
 //! this Mac's own `chat.db` and a live CI-Server, through the exact code
 //! path the background lane uses (`poll_once` →
-//! `server_ingest::ingest_imessage_message` → `POST /v1/events`). Mirrors
+//! `server_ingest::ingest_imessage_message` → `POST /v1/communications`). Mirrors
 //! `bluebubbles::import_once` — same reasoning throughout.
 //!
 //! Run with:

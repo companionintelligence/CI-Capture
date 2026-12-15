@@ -200,6 +200,16 @@ pub fn events_urls(portal_url: &str) -> Result<Vec<Url>> {
     api_endpoint_urls_ordered(portal_url, "/v1/events", &["/v1/events", "/api/v1/events"])
 }
 
+/// Candidate URLs for structured message ingest. As with capture events, the
+/// canonical Memory route has no `/api` prefix; older proxy layouts may add it.
+pub fn communications_urls(portal_url: &str) -> Result<Vec<Url>> {
+    api_endpoint_urls_ordered(
+        portal_url,
+        "/v1/communications",
+        &["/v1/communications", "/api/v1/communications"],
+    )
+}
+
 pub fn devices_urls(portal_url: &str) -> Result<Vec<Url>> {
     api_endpoint_urls(portal_url, "/api/devices")
 }
@@ -349,8 +359,8 @@ fn is_ci_server_api_key(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthCredential, Url, events_urls, graphql_urls, memory_url, normalize_server_url,
-        self_hosted_origin, server_origin, upload_urls,
+        AuthCredential, Url, communications_urls, events_urls, graphql_urls, memory_url,
+        normalize_server_url, self_hosted_origin, server_origin, upload_urls,
     };
 
     const PORTAL: &str = "https://hub.ci.computer";
@@ -440,6 +450,16 @@ mod tests {
             "http://192.168.1.20:62345/api/v1/events"
         );
 
+        let communications = communications_urls("http://192.168.1.20:62345").unwrap();
+        assert_eq!(
+            communications[0].as_str(),
+            "http://192.168.1.20:62345/v1/communications"
+        );
+        assert_eq!(
+            communications[1].as_str(),
+            "http://192.168.1.20:62345/api/v1/communications"
+        );
+
         let graphql = graphql_urls("http://localhost:62345").unwrap();
         assert_eq!(graphql[0].as_str(), "http://localhost:62345/api/graphql");
         assert_eq!(graphql[1].as_str(), "http://localhost:62345/graphql");
@@ -459,6 +479,13 @@ mod tests {
         assert_eq!(
             events[0].as_str(),
             "https://server.example.com/custom/api/v1/events"
+        );
+
+        let communications = communications_urls("https://server.example.com/custom/api/").unwrap();
+        assert_eq!(communications.len(), 1);
+        assert_eq!(
+            communications[0].as_str(),
+            "https://server.example.com/custom/api/v1/communications"
         );
     }
 

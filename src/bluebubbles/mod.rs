@@ -1,9 +1,9 @@
 //! BlueBubbles lane — prototype.
 //!
 //! Polls a self-hosted BlueBubbles server (iMessage/SMS over that Mac's own
-//! REST API — see [`client`]) and forwards new messages to CI-Server via the
-//! same generic capture-event pipeline the vizier/file-tracker lanes use
-//! (`server_ingest::ingest_bluebubbles_message` → `POST /v1/events`).
+//! REST API — see [`client`]) and forwards new messages to CI-Server as
+//! structured communications (`server_ingest::ingest_bluebubbles_message` →
+//! `POST /v1/communications`).
 //!
 //! **This is deliberately a smaller lane than file_tracker's.** It has no
 //! durable SQLite queue or dead-letter table — just a JSON cursor file
@@ -24,15 +24,9 @@
 //! (the shape `imessage::reader::ImessageCursor` uses, ordering on a field
 //! every message has) is what would actually fix it.
 //!
-//! **Known data-model gap, not yet resolved:** messages land in
-//! `ci.events`/`ci.capture_events` as an opaque JSON blob (whatever
-//! `POST /v1/events` produces), not as a `ci.communications` row with a
-//! thread id and participant edges — which is what CI-Server's *own* native
-//! BlueBubbles connector (`backend/apps/api/src/domains/bluebubbles/` in
-//! CI-Server) already produces by having CI-Server poll the same API
-//! directly. Until `/v1/events` (or a dedicated messaging ingest route)
-//! grows that structure, routing through here trades richness for "runs on
-//! the user's own Mac" — see the design note this module's tests link to.
+//! The structured route stores message content, direction, thread id and
+//! participant metadata. The local lane still does not download attachment
+//! bytes; it forwards the source attachment descriptors.
 
 pub mod check;
 pub mod client;

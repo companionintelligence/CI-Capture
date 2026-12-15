@@ -58,6 +58,8 @@ pub struct BlueBubblesMessage {
     pub is_from_me: Option<bool>,
     #[serde(rename = "dateCreated")]
     pub date_created: Option<i64>,
+    #[serde(rename = "dateRetracted")]
+    pub date_retracted: Option<i64>,
     #[serde(default)]
     pub chats: Vec<BlueBubblesChat>,
     #[serde(default)]

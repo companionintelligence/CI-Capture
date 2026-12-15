@@ -139,6 +139,13 @@ fn spawn_mock_bluebubbles(pages: Vec<Page>) -> ((String, u16), Arc<Mutex<Vec<Rec
 /// for the same reason: which request is "the one under test" is about what it
 /// says, not when it arrived.
 fn spawn_mock_ci_server(rejects: Vec<&'static str>) -> (String, Arc<Mutex<Vec<Recorded>>>) {
+    spawn_mock_ci_server_with_ack(rejects, r#"{"ingested":1,"duplicate":0,"rejected":[]}"#)
+}
+
+fn spawn_mock_ci_server_with_ack(
+    rejects: Vec<&'static str>,
+    acknowledged: &'static str,
+) -> (String, Arc<Mutex<Vec<Recorded>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let recorded: Arc<Mutex<Vec<Recorded>>> = Arc::default();
@@ -162,7 +169,7 @@ fn spawn_mock_ci_server(rejects: Vec<&'static str>) -> (String, Arc<Mutex<Vec<Re
                 .to_string();
                 respond(reader, 400, &payload);
             } else {
-                respond(reader, 200, r#"{"ingested":1,"duplicate":0,"rejected":[]}"#);
+                respond(reader, 200, acknowledged);
             }
         }
     });
@@ -238,11 +245,46 @@ async fn a_message_reaches_the_server_with_its_text_and_api_key() {
     let ci = ci_requests.lock().unwrap();
     assert_eq!(ci.len(), 1, "expected exactly one POST, got {ci:?}");
     let (path, api_key, body) = &ci[0];
-    assert_eq!(path, "/v1/events");
+    assert_eq!(path, "/v1/communications");
     assert_eq!(api_key.as_deref(), Some(&"ab".repeat(32)[..]));
-    assert!(body.contains("hello from the fixture"), "{body}");
-    assert!(body.contains("bluebubbles_message"), "{body}");
-    assert!(body.contains("bluebubbles:MSG-1"), "{body}");
+    let record: serde_json::Value = serde_json::from_str(body).unwrap();
+    let record = &record["records"][0];
+    assert_eq!(record["content"], "hello from the fixture");
+    assert_eq!(record["communication_type"], "chat");
+    assert_eq!(record["thread_id"], "+15551234567");
+    assert_eq!(record["subject"], "Alice");
+    assert_eq!(record["source_system"], "bluebubbles");
+    assert_eq!(record["source_id"], "MSG-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retracted_message_keeps_its_thread_without_republishing_its_body() {
+    let mut retracted = message("MSG-UNSENT", "withdrawn words", Some(JAN_1_2026_UNIX_MS));
+    retracted["dateRetracted"] = (JAN_1_2026_UNIX_MS + 1_000).into();
+    retracted["chats"][0]["participants"] = serde_json::json!([
+        {"address": "+15551234567", "service": "iMessage"},
+        {"address": "+15557654321", "service": "iMessage"}
+    ]);
+    let ((host, port), _) = spawn_mock_bluebubbles(vec![Page::Messages(vec![retracted])]);
+    let (origin, requests) = spawn_mock_ci_server(vec![]);
+    let config = lane_config(&origin);
+
+    let outcome = poll_once(&client_for(&host, port), &config, Uuid::nil(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(outcome.ingested, 1);
+    let requests = requests.lock().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&requests[0].2).unwrap();
+    let row = &body["records"][0];
+    assert_eq!(row["content"], "");
+    assert_eq!(row["thread_id"], "+15551234567");
+    assert_eq!(row["participants_metadata"]["from"], "+15551234567");
+    assert_eq!(row["participants_metadata"]["to"][0], "+15557654321");
+    assert_eq!(
+        row["participants_metadata"]["date_retracted"],
+        JAN_1_2026_UNIX_MS + 1_000
+    );
+    assert!(!requests[0].2.contains("withdrawn words"));
 }
 
 /// The client claims to mirror CI-Server's `bluebubblesApiClient.ts`
@@ -298,9 +340,10 @@ async fn all_messages_in_the_page_are_sent_in_order() {
 
     let ci = ci_requests.lock().unwrap();
     let bodies: Vec<&String> = ci.iter().map(|(_, _, b)| b).collect();
-    assert!(bodies[0].contains("bluebubbles:MSG-1"));
-    assert!(bodies[1].contains("bluebubbles:MSG-2"));
-    assert!(bodies[2].contains("bluebubbles:MSG-3"));
+    for (body, guid) in bodies.iter().zip(["MSG-1", "MSG-2", "MSG-3"]) {
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["records"][0]["source_id"], guid);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -327,6 +370,32 @@ async fn a_mid_page_rejection_stops_the_cursor_there_not_at_the_end() {
         2,
         "MSG-3 must never be sent once MSG-2 stopped the page"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incomplete_or_rejected_receipt_does_not_advance_the_cursor() {
+    for reply in [
+        r#"{"ingested":0,"duplicate":0,"rejected":[]}"#,
+        r#"{"ingested":0,"duplicate":0,"rejected":[{"index":0,"reason":"store unavailable"}]}"#,
+    ] {
+        let ((host, port), _) = spawn_mock_bluebubbles(vec![Page::Messages(vec![
+            message("MSG-1", "retry me", Some(JAN_1_2026_UNIX_MS)),
+            message("MSG-2", "later", Some(JAN_1_2026_UNIX_MS + 60_000)),
+        ])]);
+        let (origin, requests) = spawn_mock_ci_server_with_ack(vec![], reply);
+        let config = lane_config(&origin);
+
+        let outcome = poll_once(&client_for(&host, port), &config, Uuid::nil(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(outcome.ingested, 0, "{reply}");
+        assert_eq!(outcome.advanced_to, None, "{reply}");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "later rows must wait: {reply}"
+        );
+    }
 }
 
 /// A message with no `dateCreated` is genuinely lost — the cursor is a

@@ -10,13 +10,10 @@
 //! programmatically, only a deep link to System Settings and the user
 //! manually adding Companion Capture, then relaunching it.
 //!
-//! **Fidelity gap, deliberately scoped down for this first pass** (see
-//! `reader`'s module doc for the exact list): no `attributedBody` decoding
-//! (recent macOS messages with no plain `text` come through empty), no full
-//! chat-participant lists, no attachments/reactions/reply-threading. CI-Server's
-//! own `datasources/imessage.ts` has all of that — this lane proves the local
-//! read + forward pipeline works, matching the scope `bluebubbles`'s prototype
-//! shipped at.
+//! The reader decodes supported `attributedBody` text and preserves group
+//! participants, attachment counts, and reply/edit identifiers. Attachment
+//! bytes are not transferred by this lane; CI-Server's own importer handles
+//! those richer media paths.
 
 pub mod attributed_body;
 pub mod check;
@@ -77,8 +74,8 @@ struct Cursor {
 /// database-wide guess this lane just stopped making — and guessing wrong
 /// skips history silently, which is the failure being removed. Re-reading from
 /// the beginning costs traffic instead, and CI-Server dedups on
-/// `source_id = imessage:<guid>`, so the replay lands as duplicates-suppressed
-/// rather than as duplicated events.
+/// `source_system = imessage` and `source_id = <guid>`, so the replay lands as
+/// duplicates-suppressed rather than as duplicated communications.
 fn load_cursor(path: &Path) -> Cursor {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Cursor::default();

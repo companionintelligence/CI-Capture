@@ -1,7 +1,7 @@
 //! `--import-bluebubbles-once` — runs ONE real poll-and-ingest pass against a
 //! live BlueBubbles server and a live CI-Server, through the *exact* code
 //! path the background lane uses (`poll_once` →
-//! `server_ingest::ingest_bluebubbles_message` → `POST /v1/events`). This is
+//! `server_ingest::ingest_bluebubbles_message` → `POST /v1/communications`). This is
 //! a demonstration that the pipeline works end-to-end, not a simulation of
 //! it and not a bulk backfill tool — see `LIMIT` below.
 //!
@@ -23,7 +23,7 @@
 //! Ignores any saved sync cursor: every run starts from `after: None`
 //! (BlueBubbles' oldest messages) unless `BLUEBUBBLES_IMPORT_AFTER_MS` is
 //! set, so re-running this is safe to repeat — CI-Server's own dedup
-//! (`source_id = "bluebubbles:<guid>"`) is what actually prevents duplicates
+//! (`source_system = "bluebubbles", source_id = <guid>`) is what actually prevents duplicates
 //! on a second run, same as the background lane relies on.
 
 use anyhow::{Context, Result, bail};

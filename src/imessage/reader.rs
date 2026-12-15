@@ -6,14 +6,9 @@
 //! CI-Server's own `datasources/imessage.ts` (already run against real
 //! multi-hundred-thousand-row corpora) rather than being derived fresh —
 //! this is a SUBSET of that importer's fidelity, not a rewrite of its
-//! design. Left out for this first pass, all noted as gaps in the
-//! `imessage` module doc:
-//! - `attributedBody` decoding (recent macOS leaves `text` NULL and stores
-//!   the body only in this NSKeyedArchiver-encoded binary column — see the
-//!   TS importer's own comment on `decodeAttributedBody`)
-//! - full chat participant lists (group-chat membership) — only the chat's
-//!   identifier/display name are resolved here, not who else is in it
-//! - attachments, reactions, and reply threading
+//! design. Supported `attributedBody` text, group membership, and
+//! reaction/reply identifiers are read here. Attachment counts are retained,
+//! but attachment bytes are not transferred by this lane.
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
@@ -201,8 +196,8 @@ pub fn read_messages(
     // of them, and swallowed its own errors to boot. A message can technically
     // join more than one chat row; the lowest-ROWID join wins, which is both
     // deterministic and the same "first one found" answer the map gave — good
-    // enough for "which conversation is this," not a claim about exhaustive
-    // membership (see the module doc's participants gap).
+    // enough for "which conversation is this," not a claim that one message
+    // belongs to every chat row it happens to join.
     //
     // The `(date, ROWID) > (?1, ?2)` row-value comparison needs SQLite ≥3.15;
     // this crate bundles its own (3.4x), so it is not a host-version gamble.
