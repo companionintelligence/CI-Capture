@@ -146,6 +146,7 @@ fn fixture_chat_db(path: &std::path::Path, rows: &[(i64, &str, &str, bool, i64)]
 /// to the millisecond passes on aligned fixtures and fails on real data.
 const COCOA_2026_NANOS: i64 = 788_918_400_000_000_000;
 const ONE_MINUTE_NANOS: i64 = 60_000_000_000;
+const JAN_1_2026_UNIX_MS: i64 = 1_767_225_600_000;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_reaches_the_server_with_its_text_and_api_key() {
@@ -181,11 +182,15 @@ async fn a_message_reaches_the_server_with_its_text_and_api_key() {
         "expected exactly one POST, got {requests:?}"
     );
     let (path, api_key, body) = &requests[0];
-    assert_eq!(path, "/v1/events");
+    assert_eq!(path, "/v1/communications");
     assert_eq!(api_key.as_deref(), Some(&"ab".repeat(32)[..]));
-    assert!(body.contains("hello from the fixture"), "{body}");
-    assert!(body.contains("imessage_message"), "{body}");
-    assert!(body.contains("imessage:MSG-1"), "{body}");
+    let record: serde_json::Value = serde_json::from_str(body).unwrap();
+    let record = &record["records"][0];
+    assert_eq!(record["content"], "hello from the fixture");
+    assert_eq!(record["communication_type"], "chat");
+    assert_eq!(record["direction"], "inbound");
+    assert_eq!(record["source_system"], "imessage");
+    assert_eq!(record["source_id"], "MSG-1");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -227,9 +232,10 @@ async fn all_messages_in_the_page_are_sent_in_order() {
     let requests = recorded.lock().unwrap();
     assert_eq!(requests.len(), 3);
     let bodies: Vec<&String> = requests.iter().map(|(_, _, b)| b).collect();
-    assert!(bodies[0].contains("imessage:MSG-1"));
-    assert!(bodies[1].contains("imessage:MSG-2"));
-    assert!(bodies[2].contains("imessage:MSG-3"));
+    for (body, guid) in bodies.iter().zip(["MSG-1", "MSG-2", "MSG-3"]) {
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["records"][0]["source_id"], guid);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -319,7 +325,8 @@ async fn passing_a_cursor_excludes_everything_at_or_before_it() {
     assert_eq!(outcome.fetched, 1);
     let requests = recorded.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].2.contains("imessage:MSG-2"));
+    let parsed: serde_json::Value = serde_json::from_str(&requests[0].2).unwrap();
+    assert_eq!(parsed["records"][0]["source_id"], "MSG-2");
 }
 
 /// The whole-lane version of `reader`'s poll-twice test: an idle Mac used to
@@ -410,18 +417,15 @@ async fn a_run_of_tied_timestamps_crosses_page_boundaries_intact() {
         .iter()
         .map(|(_, _, body)| {
             let json: serde_json::Value = serde_json::from_str(body).unwrap();
-            json["events"][0]["source_id"].as_str().unwrap().to_string()
+            json["records"][0]["source_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
         })
         .collect();
     assert_eq!(
         sent,
-        [
-            "imessage:MSG-1",
-            "imessage:MSG-2",
-            "imessage:MSG-3",
-            "imessage:MSG-4",
-            "imessage:MSG-5"
-        ],
+        ["MSG-1", "MSG-2", "MSG-3", "MSG-4", "MSG-5"],
         "every tied row sent exactly once, in order"
     );
 }
@@ -463,10 +467,7 @@ async fn a_zero_date_and_a_null_is_from_me_do_not_take_the_page_down_with_them()
         .iter()
         .map(|(_, _, body)| {
             let json: serde_json::Value = serde_json::from_str(body).unwrap();
-            json["events"][0]["occurred_at"]
-                .as_str()
-                .unwrap()
-                .to_string()
+            json["records"][0]["time"].as_str().unwrap().to_string()
         })
         .collect();
     // The zero row is Cocoa's own epoch and sorts first; the real row keeps its
@@ -475,15 +476,10 @@ async fn a_zero_date_and_a_null_is_from_me_do_not_take_the_page_down_with_them()
     assert_eq!(occurred[1], "2026-01-01T00:00:00.000Z");
 }
 
-/// Regression test for a real bug found running this against a live
-/// database: a message with `text IS NULL` (e.g. an `attributedBody`-only
-/// row, see `reader`'s module doc) produced `description: null` in the
-/// ingest JSON, and CI-Server's schema rejects an explicit `null` for an
-/// optional string field — it wants the key omitted entirely. 35 of 50 real
-/// messages failed this way in one batch before `CaptureEvent` got
-/// `skip_serializing_if` on `description`.
+/// A message with no text (for example, an attributedBody-only row) still
+/// needs a valid `content` string for `/v1/communications`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_with_no_text_is_still_ingested_not_rejected_as_a_null_description() {
+async fn a_message_with_no_text_is_still_ingested_with_empty_content() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chat.db");
     let conn = Connection::open(&db_path).unwrap();
@@ -512,11 +508,39 @@ async fn a_message_with_no_text_is_still_ingested_not_rejected_as_a_null_descrip
     let requests = recorded.lock().unwrap();
     let body = &requests[0].2;
     let json: serde_json::Value = serde_json::from_str(body).unwrap();
-    let event = &json["events"][0];
-    assert!(
-        !event.as_object().unwrap().contains_key("description"),
-        "description must be OMITTED, not sent as null, when there is no text: {body}"
+    let record = &json["records"][0];
+    assert_eq!(record["content"], "", "content must be a string: {body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsent_local_message_keeps_its_record_without_republishing_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("chat.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(reader::FIXTURE_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, is_from_me, date, date_retracted) VALUES (1, 'MSG-UNSENT', 'withdrawn words', 0, ?1, ?2)",
+        params![COCOA_2026_NANOS, COCOA_2026_NANOS + ONE_MINUTE_NANOS],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (origin, recorded) = spawn_mock_server(vec![]);
+    let config = lane_config(&origin);
+    let outcome = poll_once(&db_path, &config, Uuid::nil(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(outcome.ingested, 1);
+
+    let requests = recorded.lock().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&requests[0].2).unwrap();
+    let record = &body["records"][0];
+    assert_eq!(record["content"], "");
+    assert_eq!(
+        record["participants_metadata"]["date_retracted"],
+        JAN_1_2026_UNIX_MS + 60_000
     );
+    assert!(!requests[0].2.contains("withdrawn words"));
 }
 
 /// A page with nothing ingestible left in it has no acknowledged row to

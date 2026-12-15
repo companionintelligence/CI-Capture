@@ -7,7 +7,9 @@ use uuid::Uuid;
 use crate::config::AppConfig;
 use crate::db::VizierEventRecord;
 use crate::error_body::{error_body_suffix, error_code_suffix};
-use crate::server_common::{AuthCredential, events_urls, files_urls, upload_urls};
+use crate::server_common::{
+    AuthCredential, communications_urls, events_urls, files_urls, upload_urls,
+};
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -59,6 +61,34 @@ pub(crate) struct CaptureEvent {
 #[derive(Debug, Serialize)]
 struct IngestEventsRequest<'a> {
     events: &'a [CaptureEvent],
+}
+
+/// CI-Memory's `/v1/communications` accepts the message data as first-class
+/// communications. Stable provenance lets a cursor replay after a crash
+/// without creating a second row or a detached generic event.
+#[derive(Debug, Serialize)]
+struct CommunicationRecord {
+    time: String,
+    communication_type: &'static str,
+    direction: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    device_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    participants_metadata: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
+    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachments: Option<Value>,
+    source_type: &'static str,
+    source_system: &'static str,
+    source_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct IngestCommunicationsRequest<'a> {
+    records: &'a [CommunicationRecord],
 }
 
 /// What CI-Server acknowledged for one `POST /v1/events`. Never a partial
@@ -480,17 +510,9 @@ pub async fn ingest_vizier_event(
     .map_err(anyhow::Error::from)
 }
 
-/// Ship one BlueBubbles message to CI-Server via the generic capture-event
-/// pipeline (see `crate::bluebubbles`'s module doc for the known gap this
-/// leaves — it lands as an event blob, not a `ci.communications` row).
-///
-/// `title`/`description` (the two fields CI-Server's search indexer actually
-/// embeds — see `file_event_description`'s doc comment above for the same
-/// reasoning applied to file events) carry the chat name and message text.
-/// Message *content* therefore reaches the server and, from there, disk and
-/// logs on that machine — same trust boundary as every other capture lane,
-/// but worth being explicit about for a lane that carries someone else's
-/// words, not just this device's own activity.
+/// Ship one BlueBubbles message as a structured communication. The source
+/// GUID is stable across re-polls and matches Memory's BlueBubbles import
+/// identity, so an acknowledged cursor and an idempotent server record agree.
 pub async fn ingest_bluebubbles_message(
     config: &AppConfig,
     device_id: Uuid,
@@ -507,46 +529,72 @@ pub async fn ingest_bluebubbles_message(
             message.guid, message.date_created
         ))
     })?;
+    if message.guid.trim().is_empty() {
+        return Err(IngestError::permanent(
+            "BlueBubbles message has no GUID for deduplication",
+        ));
+    }
 
-    let title = chat
+    let subject = chat
         .and_then(|c| c.display_name.clone().or_else(|| c.chat_identifier.clone()))
         .or_else(|| message.handle.as_ref().map(|h| h.address.clone()));
-
-    let payload = serde_json::json!({
-        "device_id": device_id,
-        "guid": message.guid,
-        "chat_guid": chat.map(|c| c.guid.clone()),
-        "is_from_me": message.is_from_me,
+    let service = message
+        .handle
+        .as_ref()
+        .and_then(|handle| handle.service.as_deref());
+    let from_me = message.is_from_me.unwrap_or(false);
+    let sender = (!from_me)
+        .then(|| message.handle.as_ref().map(|handle| handle.address.clone()))
+        .flatten();
+    let mut recipients: Vec<String> = chat
+        .map(|c| c.participants.iter().map(|p| p.address.clone()).collect())
+        .unwrap_or_default();
+    if from_me && recipients.is_empty() {
+        if let Some(handle) = &message.handle {
+            recipients.push(handle.address.clone());
+        }
+    }
+    recipients.retain(|address| sender.as_deref() != Some(address.as_str()));
+    let mut metadata = serde_json::json!({
+        "chat_guid": chat.map(|c| &c.guid),
         "handle": message.handle,
-        "attachments": message.attachments,
+        "date_retracted": message.date_retracted,
     });
-
-    post_capture_event(
+    if let Some(sender) = sender {
+        metadata["from"] = sender.into();
+    }
+    if !recipients.is_empty() {
+        metadata["to"] = serde_json::json!(recipients);
+    }
+    post_communication(
         config,
-        CaptureEvent {
-            source_system: "ci-applet",
-            source_id: format!("bluebubbles:{}", message.guid),
-            kind: "bluebubbles_message".to_string(),
-            occurred_at: occurred_at.clone(),
-            ended_at: None,
-            observed_at: Some(occurred_at),
-            title,
-            description: message.text.clone(),
-            payload,
-            capture_tick_id: None,
+        CommunicationRecord {
+            time: occurred_at,
+            communication_type: message_type(service),
+            direction: if from_me { "outbound" } else { "inbound" },
+            thread_id: chat
+                .and_then(|c| c.chat_identifier.clone())
+                .or_else(|| message.handle.as_ref().map(|h| h.address.clone())),
+            device_id: device_id.to_string(),
+            participants_metadata: Some(metadata),
+            subject,
+            content: if message.date_retracted.is_some() {
+                String::new()
+            } else {
+                message.text.clone().unwrap_or_default()
+            },
+            attachments: (message.date_retracted.is_none() && !message.attachments.is_empty())
+                .then(|| serde_json::json!(message.attachments)),
+            source_type: "communication",
+            source_system: "bluebubbles",
+            source_id: message.guid.clone(),
         },
     )
     .await
 }
 
-/// Ship one locally-read iMessage/SMS row to CI-Server via the generic
-/// capture-event pipeline. Structurally close to `ingest_bluebubbles_message`
-/// (same underlying kind of data, same transport) but kept separate and
-/// tagged with a distinct `kind`/`source_id` prefix — this row came from
-/// reading a file on disk, not from a network API, and that provenance is
-/// worth keeping distinguishable server-side. See `crate::imessage`'s module
-/// doc for the same message-content-reaches-the-server caveat
-/// `ingest_bluebubbles_message` documents above.
+/// Ship one locally-read iMessage/SMS row as a structured communication,
+/// preserving its thread, participants and source provenance.
 pub async fn ingest_imessage_message(
     config: &AppConfig,
     device_id: Uuid,
@@ -563,52 +611,148 @@ pub async fn ingest_imessage_message(
         ))
     })?;
 
-    let title = row
+    let subject = row
         .chat_display_name
         .clone()
         .or_else(|| row.chat_identifier.clone())
         .or_else(|| row.handle.clone());
-
-    let payload = serde_json::json!({
-        "device_id": device_id,
-        "rowid": row.rowid,
-        "chat_identifier": row.chat_identifier,
-        "is_from_me": row.is_from_me,
+    let sender = (!row.is_from_me).then(|| row.handle.clone()).flatten();
+    let mut recipients = row.participants.clone();
+    if row.is_from_me && recipients.is_empty() {
+        if let Some(handle) = &row.handle {
+            recipients.push(handle.clone());
+        }
+    }
+    recipients.retain(|address| sender.as_deref() != Some(address.as_str()));
+    let mut metadata = serde_json::json!({
         "handle": row.handle,
         "service": row.service,
+        "rowid": row.rowid,
         "attachment_count": row.attachment_count,
-        // Chat membership, so a group thread arrives with the people in it
-        // rather than just a name. Outbound messages have no `handle`, so
-        // without this they carried no recipient at all.
-        "participants": row.participants,
-        // Threading and edit state. A reply that flattens into the main thread
-        // and an edit presented as the original are both silent corruptions of
-        // what was actually said.
         "thread_originator_guid": row.thread_originator_guid,
         "associated_message_guid": row.associated_message_guid,
         "date_edited": row.date_edited_unix_ms,
         "date_retracted": row.date_retracted_unix_ms,
     });
-
-    post_capture_event(
+    if let Some(sender) = sender {
+        metadata["from"] = sender.into();
+    }
+    if !recipients.is_empty() {
+        metadata["to"] = serde_json::json!(recipients);
+    }
+    post_communication(
         config,
-        CaptureEvent {
-            source_system: "ci-applet",
-            source_id: format!(
-                "imessage:{}",
-                row.guid.clone().unwrap_or_else(|| row.rowid.to_string())
-            ),
-            kind: "imessage_message".to_string(),
-            occurred_at: occurred_at.clone(),
-            ended_at: None,
-            observed_at: Some(occurred_at),
-            title,
-            description: row.text.clone(),
-            payload,
-            capture_tick_id: None,
+        CommunicationRecord {
+            time: occurred_at,
+            communication_type: message_type(row.service.as_deref()),
+            direction: if row.is_from_me {
+                "outbound"
+            } else {
+                "inbound"
+            },
+            thread_id: row.chat_identifier.clone().or_else(|| row.handle.clone()),
+            device_id: device_id.to_string(),
+            participants_metadata: Some(metadata),
+            subject,
+            content: if row.date_retracted_unix_ms.is_some() {
+                String::new()
+            } else {
+                row.text.clone().unwrap_or_default()
+            },
+            attachments: None,
+            source_type: "communication",
+            source_system: "imessage",
+            source_id: row
+                .guid
+                .clone()
+                .unwrap_or_else(|| format!("rowid:{device_id}:{}", row.rowid)),
         },
     )
     .await
+}
+
+fn message_type(service: Option<&str>) -> &'static str {
+    if service.is_some_and(|value| value.eq_ignore_ascii_case("sms")) {
+        "sms"
+    } else {
+        "chat"
+    }
+}
+
+async fn post_communication(
+    config: &AppConfig,
+    record: CommunicationRecord,
+) -> Result<(), IngestError> {
+    let credential =
+        AuthCredential::from_config(config).map_err(|e| IngestError::transient(e.to_string()))?;
+    let client = Client::builder()
+        .no_proxy()
+        .use_rustls_tls()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| {
+            IngestError::transient(format!("building communication ingest client: {e}"))
+        })?;
+    let records = [record];
+    let request = IngestCommunicationsRequest { records: &records };
+    let mut last_error = None;
+    for url in communications_urls(&config.server.portal_url)
+        .map_err(|e| IngestError::transient(e.to_string()))?
+    {
+        let response = match credential
+            .apply(client.post(url.clone()))
+            .json(&request)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Some(IngestError::transient(format!(
+                    "sending communication ingest request to {url}: {error}"
+                )));
+                continue;
+            }
+        };
+        let status = response.status();
+        if should_try_next_endpoint(status) {
+            let body = response.text().await.unwrap_or_default();
+            last_error = Some(IngestError::from_status(status, &body, &url));
+            continue;
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(IngestError::from_status(status, &body, &url));
+        }
+        let body: IngestEventsResponse = response.json().await.map_err(|error| {
+            IngestError::transient(format!("decoding communication ingest response: {error}"))
+        })?;
+        if !body.rejected.is_empty() {
+            return Err(IngestError {
+                permanent: false,
+                reached_server: true,
+                rows_rejected: true,
+                message: format!(
+                    "communication ingest rejected {} row(s) for re-send{}",
+                    body.rejected.len(),
+                    error_code_suffix(&body.rejected[0].reason)
+                ),
+            });
+        }
+        if body.ingested + body.duplicate != 1 {
+            return Err(IngestError {
+                permanent: false,
+                reached_server: true,
+                rows_rejected: false,
+                message: format!(
+                    "communication ingest acknowledged {} of 1 row(s)",
+                    body.ingested + body.duplicate
+                ),
+            });
+        }
+        return Ok(());
+    }
+    Err(last_error
+        .unwrap_or_else(|| IngestError::transient("no communication ingest endpoint candidates")))
 }
 
 // ── Internal ──────────────────────────────────────────────────────────────────
