@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -396,6 +397,10 @@ pub struct AppConfig {
     /// for this field alone.
     #[serde(default = "crash_reporting_default")]
     pub crash_reporting: bool,
+    /// Memories (by base URL) that refused an ML-DSA-65 sign-in token, and
+    /// until when they are asked for Ed25519 only. See `crate::token_alg`.
+    #[serde(default)]
+    pub ed25519_only_memories: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
 /// `true` — see [`AppConfig::crash_reporting`].
@@ -429,6 +434,7 @@ impl Default for AppConfig {
             onboarding_completed: false,
             ui_language: crate::locale::Language::default(),
             crash_reporting: crash_reporting_default(),
+            ed25519_only_memories: BTreeMap::new(),
         }
     }
 }
