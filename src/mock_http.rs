@@ -113,6 +113,16 @@ pub fn jwt(claims: serde_json::Value) -> String {
     format!("eyJhbGciOiJFZERTQSJ9.{payload}.sig")
 }
 
+/// An unsigned JWT whose header names `alg`.
+pub fn jwt_with_alg(alg: &str, claims: serde_json::Value) -> String {
+    let encode = |value: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&value).expect("jwt part"))
+    };
+    let header = encode(serde_json::json!({ "alg": alg }));
+    format!("{header}.{}.sig", encode(claims))
+}
+
 /// The OIDC discovery document of a Portal at `origin`, whose issuer is
 /// `<origin>/api/auth`.
 pub fn discovery_document(origin: &str) -> String {

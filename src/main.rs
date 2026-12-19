@@ -46,6 +46,7 @@ mod svg_icon;
 mod sync;
 mod telemetry;
 mod theme;
+mod token_alg;
 mod tokens;
 mod upload_ui;
 mod watcher;
@@ -1541,8 +1542,14 @@ fn sign_in_with(
             });
 
     let runtime = Runtime::new().context("creating runtime for portal sign-in")?;
+    // Ask for an ML-DSA-65 token when the Memory it goes to takes one. Before
+    // the first sign-in no Memory is known yet, so that one is Ed25519.
+    let memory_url = target
+        .as_ref()
+        .map_or(before.server.portal_url.as_str(), |t| t.url.as_str());
+    let token_alg = runtime.block_on(token_alg::for_sign_in(&before, memory_url, Utc::now()));
     let outcome = runtime
-        .block_on(oidc::login(&before.oidc, resource, open_browser))
+        .block_on(oidc::login(&before.oidc, resource, token_alg, open_browser))
         .map_err(|err| match &target {
             Some(target) if err.is::<oidc::ResourceRefused>() => {
                 anyhow!("{}", t!("tray.self_hosted.not_addressed", url = target.url))
@@ -1645,7 +1652,10 @@ fn connect_hub(
     if config.identity.device_id.is_none()
         && let Some(token) = id_token.as_deref()
     {
-        match runtime.block_on(async { register_device(config, token).await }) {
+        let registered = runtime.block_on(with_ed25519_fallback(config, token, async |c, t| {
+            register_device(c, t).await
+        }));
+        match registered {
             Ok(device_id) => {
                 config.identity.device_id = Some(device_id);
                 log::info!("registered device {device_id} with CI-Server");
@@ -1658,10 +1668,18 @@ fn connect_hub(
     // fresh, so ingest survives past the token's expiry (the portal's refresh
     // grant never reissues an id_token). On failure the id_token stays the
     // bearer and the refresh loop retries the mint while it can.
+    // (Re-read: a refused ML-DSA-65 token may have been replaced just above.)
+    let id_token = config
+        .oidc_session
+        .as_ref()
+        .and_then(|s| s.id_token.clone());
     if !config.server.portal_url.trim().is_empty()
         && let Some(token) = id_token.as_deref()
     {
-        match runtime.block_on(async { mint_api_key(config, token).await }) {
+        let minted = runtime.block_on(with_ed25519_fallback(config, token, async |c, t| {
+            mint_api_key(c, t).await
+        }));
+        match minted {
             Ok(key) => {
                 config.server.applet_auth_token = Some(key);
                 log::info!("minted durable CI-Server api key for ingest");
@@ -1889,7 +1907,13 @@ async fn register_device(config: &AppConfig, token: &str) -> Result<Uuid> {
                 last_error = Some(anyhow!("POST {url} → HTTP {}", resp.status()));
                 continue;
             }
-            Ok(resp) => return Err(anyhow!("POST {url} → HTTP {}", resp.status())),
+            Ok(resp) => {
+                let status = resp.status();
+                return Err(token_alg::http_error(
+                    status,
+                    format!("POST {url} → HTTP {status}"),
+                ));
+            }
             Err(err) => return Err(anyhow!("POST {url}: {err}")),
         }
     }
@@ -1949,7 +1973,13 @@ async fn mint_api_key(config: &AppConfig, bearer: &str) -> Result<String> {
                 last_error = Some(anyhow!("GET {url} → HTTP {}", resp.status()));
                 continue;
             }
-            Ok(resp) => return Err(anyhow!("GET {url} → HTTP {}", resp.status())),
+            Ok(resp) => {
+                let status = resp.status();
+                return Err(token_alg::http_error(
+                    status,
+                    format!("GET {url} → HTTP {status}"),
+                ));
+            }
             Err(err) => return Err(anyhow!("GET {url}: {err}")),
         };
 
@@ -1963,8 +1993,10 @@ async fn mint_api_key(config: &AppConfig, bearer: &str) -> Result<String> {
                 .map_err(|err| anyhow!("DELETE {delete_url}: {err}"))?;
             // 404 = already gone (a racing rotation won) — the name is free
             // either way.
-            if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
-                return Err(anyhow!("DELETE {delete_url} → HTTP {}", resp.status()));
+            let status = resp.status();
+            if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
+                let message = format!("DELETE {delete_url} → HTTP {status}");
+                return Err(token_alg::http_error(status, message));
             }
         }
 
@@ -1975,8 +2007,12 @@ async fn mint_api_key(config: &AppConfig, bearer: &str) -> Result<String> {
             .send()
             .await
             .map_err(|err| anyhow!("POST {url}: {err}"))?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("POST {url} → HTTP {}", resp.status()));
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(token_alg::http_error(
+                status,
+                format!("POST {url} → HTTP {status}"),
+            ));
         }
         let v: serde_json::Value = resp.json().await.context("decoding api-key response")?;
         return v
@@ -2036,6 +2072,8 @@ fn spawn_token_refresh(
         let mut skip_registration_ticks: u32 = 0;
         let mut skip_mint_ticks: u32 = 0;
         let mut expired = false;
+        // Reads the Memory's health on the first refresh of this run.
+        let mut token_alg_choice = token_alg::RefreshChoice::default();
         loop {
             match token_refresh_tick(
                 &manager,
@@ -2046,6 +2084,7 @@ fn spawn_token_refresh(
                 skip_refresh_ticks == 0,
                 skip_registration_ticks == 0,
                 skip_mint_ticks == 0,
+                &mut token_alg_choice,
             ) {
                 Ok(outcome) => {
                     match outcome.refresh {
@@ -2119,6 +2158,7 @@ fn token_refresh_tick(
     try_refresh: bool,
     try_registration: bool,
     try_mint: bool,
+    token_alg_choice: &mut token_alg::RefreshChoice,
 ) -> Result<TickOutcome> {
     let mut outcome = TickOutcome {
         refresh: ConcernOutcome::Idle,
@@ -2146,7 +2186,8 @@ fn token_refresh_tick(
                 .build()
                 .context("building refresh client")?;
             let disco = oidc::discover(&client, &config.oidc.issuer).await?;
-            oidc::refresh(&client, &disco, &config.oidc, &refresh_token).await
+            let alg = token_alg_choice.for_refresh(&config, Utc::now()).await;
+            oidc::refresh(&client, &disco, &config.oidc, &refresh_token, alg).await
         });
         match refreshed {
             Ok(tokens) => {
@@ -2230,6 +2271,8 @@ fn token_refresh_tick(
             .is_none_or(|resource| oidc::addressed_to(&id_token, resource))
         && !oidc::token_expiring(session.expires_at, Utc::now(), skew)
     {
+        // A refused ML-DSA-65 token may be swapped for an Ed25519 one in here.
+        let mut after = config.clone();
         let minted = runtime.block_on(async {
             if config.server.self_hosted_resource.is_some() {
                 self_hosted::mint_capture_key(
@@ -2240,15 +2283,21 @@ fn token_refresh_tick(
                 .await
                 .map_err(anyhow::Error::new)
             } else {
-                mint_api_key(&config, &id_token).await
+                with_ed25519_fallback(&mut after, &id_token, async |c, t| mint_api_key(c, t).await)
+                    .await
             }
         });
+        if carry_fallback(manager, &config, &after)? {
+            let fresh = manager.load_or_default()?;
+            *shared.lock() = fresh.clone();
+            worker.update_config(fresh);
+        }
         match minted {
             Ok(key) => {
                 // Reload → merge → save; only swap the bearer if it is still
-                // the id_token we exchanged, for the same server.
+                // the token we exchanged, for the same server.
                 let mut fresh = manager.load_or_default()?;
-                if fresh.server.applet_auth_token.as_deref() == Some(id_token.as_str())
+                if fresh.server.applet_auth_token == after.server.applet_auth_token
                     && fresh.server.portal_url == config.server.portal_url
                 {
                     fresh.server.applet_auth_token = Some(key);
@@ -2267,6 +2316,101 @@ fn token_refresh_tick(
     }
 
     Ok(outcome)
+}
+
+/// Run `call` with `token`. When the Memory refuses it with 401 and it is an
+/// ML-DSA-65 token, fall back once ([`fall_back_to_ed25519`]) and run `call`
+/// once more with the Ed25519 token. Never more than that.
+async fn with_ed25519_fallback<T>(
+    config: &mut AppConfig,
+    token: &str,
+    call: impl AsyncFn(&AppConfig, &str) -> Result<T>,
+) -> Result<T> {
+    match call(config, token).await {
+        Err(err) if err.is::<token_alg::Unauthorized>() && token_alg::is_ml_dsa(token) => {
+            match fall_back_to_ed25519(config, Utc::now()).await {
+                Some(ed25519) => call(config, &ed25519).await,
+                None => Err(err),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Save what [`fall_back_to_ed25519`] changed between `before` and `after`:
+/// the remembered Memory always, the new session and bearer only while
+/// `before`'s are still the live ones (reload → merge → save, as everywhere
+/// in the refresh loop). Returns whether anything was saved.
+fn carry_fallback(manager: &ConfigManager, before: &AppConfig, after: &AppConfig) -> Result<bool> {
+    if after.ed25519_only_memories == before.ed25519_only_memories
+        && after.oidc_session == before.oidc_session
+    {
+        return Ok(false);
+    }
+    let mut fresh = manager.load_or_default()?;
+    fresh
+        .ed25519_only_memories
+        .extend(after.ed25519_only_memories.clone());
+    if fresh.oidc_session == before.oidc_session {
+        fresh.oidc_session = after.oidc_session.clone();
+        if fresh.server.applet_auth_token == before.server.applet_auth_token {
+            fresh.server.applet_auth_token = after.server.applet_auth_token.clone();
+        }
+    }
+    manager
+        .save(&fresh)
+        .context("persisting the Ed25519 fallback")?;
+    Ok(true)
+}
+
+/// Decision 6's fallback (`crate::token_alg`): the Memory refused an ML-DSA-65
+/// token, most likely at an older Hub's gateway. Remember it as Ed25519-only
+/// for 24 hours, and refresh once without `ci_token_alg`. Returns the new
+/// Ed25519 id_token, now in `config`, when the refresh gave one.
+///
+/// Without a refresh token, or when the refresh brings no id_token, the next
+/// sign-in is Ed25519 instead. A Memory already remembered gets no second
+/// refresh, so one refusal never leads to more than one.
+async fn fall_back_to_ed25519(
+    config: &mut AppConfig,
+    now: chrono::DateTime<Utc>,
+) -> Option<String> {
+    let memory_url = config.server.portal_url.clone();
+    if token_alg::ed25519_only(config, &memory_url, now) {
+        return None;
+    }
+    token_alg::remember_ed25519_only(config, &memory_url, now);
+    log::warn!("Memory refused a post-quantum sign-in token; asking for Ed25519 for 24 hours");
+
+    let session = config.oidc_session.clone()?;
+    let refresh_token = session.refresh_token.clone()?;
+    if config.oidc.issuer.trim().is_empty() {
+        return None;
+    }
+    let refreshed = async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .use_rustls_tls()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("building refresh client")?;
+        let disco = oidc::discover(&client, &config.oidc.issuer).await?;
+        oidc::refresh(&client, &disco, &config.oidc, &refresh_token, None).await
+    }
+    .await;
+    let tokens = match refreshed {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            log::warn!("Ed25519 refresh after a refused token failed: {err:#}");
+            return None;
+        }
+    };
+    apply_refreshed_tokens(config, &session, tokens);
+    config
+        .oidc_session
+        .as_ref()
+        .and_then(|s| s.id_token.clone())
+        .filter(|token| session.id_token.as_ref() != Some(token) && !token_alg::is_ml_dsa(token))
 }
 
 /// Fold a refreshed token set into the stored session + ingest bearer.
@@ -2552,6 +2696,244 @@ mod self_hosted_sign_in_tests {
         assert_eq!(session.id_token, Some(addressed));
         assert_eq!(session.access_token.as_deref(), Some("new"));
         assert_eq!(session.refresh_token.as_deref(), Some("r2"));
+    }
+}
+
+/// Decision 6 end to end: a mock Portal that signs ML-DSA-65 when asked, a
+/// mock Memory behind a gateway that may refuse it.
+#[cfg(test)]
+mod ml_dsa_sign_in_tests {
+    use super::*;
+    use crate::mock_http::{self, jwt, jwt_with_alg};
+
+    fn key() -> String {
+        "a".repeat(64)
+    }
+
+    /// A Memory whose health lists ML-DSA-65. `refuse_ml_dsa` stands for an
+    /// older Hub gateway in front of it; `refuse_all` for one that takes nothing.
+    fn memory(refuse_ml_dsa: bool, refuse_all: bool) -> mock_http::Server {
+        mock_http::Server::start(move |_, request| {
+            if request.path == "/api/health" {
+                let health = serde_json::json!({ "portalTokenAlgs": ["EdDSA", "ML-DSA-65"] });
+                return (200, health.to_string());
+            }
+            let ml_dsa = request
+                .header("authorization")
+                .and_then(|bearer| bearer.strip_prefix("Bearer "))
+                .is_some_and(token_alg::is_ml_dsa);
+            if refuse_all || (refuse_ml_dsa && ml_dsa) {
+                return (401, "{}".into());
+            }
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/keys") => (200, "[]".into()),
+                ("POST", "/api/keys") => (201, serde_json::json!({ "key": key() }).to_string()),
+                ("POST", "/api/devices") => (
+                    201,
+                    serde_json::json!({ "device_id": Uuid::new_v4().to_string() }).to_string(),
+                ),
+                _ => (404, "{}".into()),
+            }
+        })
+    }
+
+    /// A Portal that signs ML-DSA-65 when asked and issues a refresh token
+    /// when `refresh_tokens`.
+    fn portal(refresh_tokens: bool) -> mock_http::Server {
+        mock_http::Server::start(move |origin, request| {
+            if request.path.ends_with("openid-configuration") {
+                return (200, mock_http::discovery_document(origin));
+            }
+            let claims = serde_json::json!({
+                "sub": "me", "aud": "ci-applet", "exp": Utc::now().timestamp() + 3600
+            });
+            let id_token = if request.body.contains("ci_token_alg=ML-DSA-65") {
+                jwt_with_alg(token_alg::ML_DSA_65, claims)
+            } else {
+                jwt(claims)
+            };
+            let mut body = serde_json::json!({ "access_token": "access", "id_token": id_token });
+            if refresh_tokens {
+                body["refresh_token"] = "r".into();
+            }
+            (200, body.to_string())
+        })
+    }
+
+    /// Signed in before, so the Memory is known at sign-in.
+    fn manager(
+        dir: &tempfile::TempDir,
+        portal: &mock_http::Server,
+        memory: &mock_http::Server,
+    ) -> ConfigManager {
+        let manager = ConfigManager::at(dir.path().join("config.json"));
+        let mut config = AppConfig::default();
+        config.oidc.issuer = format!("{}/api/auth", portal.origin);
+        config.server.portal_url = format!("{}/", memory.origin);
+        manager.save(&config).unwrap();
+        manager
+    }
+
+    /// `(grant_type, asked for ML-DSA-65)` of every token request.
+    fn token_requests(portal: &mock_http::Server) -> Vec<(&'static str, bool)> {
+        portal
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.ends_with("/token"))
+            .map(|r| {
+                let grant = if r.body.contains("grant_type=refresh_token") {
+                    "refresh"
+                } else {
+                    "code"
+                };
+                (grant, r.body.contains("ci_token_alg=ML-DSA-65"))
+            })
+            .collect()
+    }
+
+    fn remembered(manager: &ConfigManager, memory: &mock_http::Server) -> bool {
+        let config = manager.load_or_default().unwrap();
+        token_alg::ed25519_only(&config, &memory.origin, Utc::now())
+    }
+
+    #[test]
+    fn a_memory_that_takes_ml_dsa_gets_an_ml_dsa_sign_in() {
+        let (portal, memory) = (portal(true), memory(false, false));
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir, &portal, &memory);
+
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+
+        assert_eq!(token_requests(&portal), [("code", true)]);
+        let config = manager.load_or_default().unwrap();
+        assert_eq!(config.server.applet_auth_token, Some(key()));
+        let session = config.oidc_session.unwrap();
+        assert!(token_alg::is_ml_dsa(session.id_token.as_deref().unwrap()));
+        assert!(!remembered(&manager, &memory));
+    }
+
+    #[test]
+    fn a_refused_ml_dsa_token_falls_back_once_and_is_remembered_for_24_hours() {
+        let (portal, memory) = (portal(true), memory(true, false));
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir, &portal, &memory);
+
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+
+        // One refresh, without the parameter, then the retries succeed.
+        assert_eq!(
+            token_requests(&portal),
+            [("code", true), ("refresh", false)]
+        );
+        let config = manager.load_or_default().unwrap();
+        assert_eq!(config.server.applet_auth_token, Some(key()));
+        assert!(config.identity.device_id.is_some());
+        let session = config.oidc_session.clone().unwrap();
+        assert!(!token_alg::is_ml_dsa(session.id_token.as_deref().unwrap()));
+        let refused = memory
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/api/devices")
+            .count();
+        assert_eq!(refused, 2, "one refusal, one retry");
+        let until = config.ed25519_only_memories[&memory.origin];
+        let left = until - Utc::now();
+        assert!(left > chrono::Duration::hours(23) && left <= chrono::Duration::hours(24));
+
+        // The next sign-in asks for Ed25519…
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+        assert_eq!(token_requests(&portal)[2], ("code", false));
+
+        // …until the 24 hours are up.
+        let mut config = manager.load_or_default().unwrap();
+        config.ed25519_only_memories.insert(
+            memory.origin.clone(),
+            Utc::now() - chrono::Duration::seconds(1),
+        );
+        manager.save(&config).unwrap();
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+        assert_eq!(token_requests(&portal)[3], ("code", true));
+    }
+
+    #[test]
+    fn a_memory_that_refuses_everything_costs_one_refresh_and_no_loop() {
+        let (portal, memory) = (portal(true), memory(true, true));
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir, &portal, &memory);
+
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+
+        assert_eq!(
+            token_requests(&portal),
+            [("code", true), ("refresh", false)]
+        );
+        // Registration: refused, retried once with the Ed25519 token. The mint
+        // that follows carries that Ed25519 token, so its refusal is final.
+        let refusals = memory
+            .requests()
+            .iter()
+            .filter(|r| r.path != "/api/health")
+            .count();
+        assert_eq!(refusals, 3);
+        assert!(remembered(&manager, &memory));
+    }
+
+    #[test]
+    fn the_refresh_loop_saves_a_fallback_only_over_its_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::at(dir.path().join("config.json"));
+        let mut before = AppConfig::default();
+        before.server.portal_url = "https://memory.example.com/".into();
+        before.server.applet_auth_token = Some("ml-dsa".into());
+        before.oidc_session = Some(config::OidcSession {
+            id_token: Some("ml-dsa".into()),
+            ..Default::default()
+        });
+        manager.save(&before).unwrap();
+
+        assert!(!carry_fallback(&manager, &before, &before).unwrap());
+
+        let mut after = before.clone();
+        let memory_url = after.server.portal_url.clone();
+        token_alg::remember_ed25519_only(&mut after, &memory_url, Utc::now());
+        after.server.applet_auth_token = Some("ed25519".into());
+        after.oidc_session.as_mut().unwrap().id_token = Some("ed25519".into());
+        assert!(carry_fallback(&manager, &before, &after).unwrap());
+        let saved = manager.load_or_default().unwrap();
+        assert_eq!(saved.server.applet_auth_token.as_deref(), Some("ed25519"));
+        assert_eq!(saved.ed25519_only_memories, after.ed25519_only_memories);
+
+        // A sign-in made meanwhile keeps its session; the Memory is still remembered.
+        let mut signed_in = before.clone();
+        signed_in.oidc_session.as_mut().unwrap().id_token = Some("newer".into());
+        signed_in.server.applet_auth_token = Some("newer".into());
+        manager.save(&signed_in).unwrap();
+        assert!(carry_fallback(&manager, &before, &after).unwrap());
+        let saved = manager.load_or_default().unwrap();
+        assert_eq!(saved.server.applet_auth_token.as_deref(), Some("newer"));
+        assert_eq!(saved.ed25519_only_memories, after.ed25519_only_memories);
+    }
+
+    #[test]
+    fn without_a_refresh_token_the_next_sign_in_is_ed25519() {
+        let (portal, memory) = (portal(false), memory(true, false));
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir, &portal, &memory);
+
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+        assert_eq!(token_requests(&portal), [("code", true)]);
+        assert!(remembered(&manager, &memory));
+        assert_ne!(
+            manager.load_or_default().unwrap().server.applet_auth_token,
+            Some(key())
+        );
+
+        sign_in_with(&manager, None, mock_http::fake_browser).unwrap();
+        assert_eq!(token_requests(&portal)[1], ("code", false));
+        assert_eq!(
+            manager.load_or_default().unwrap().server.applet_auth_token,
+            Some(key())
+        );
     }
 }
 
