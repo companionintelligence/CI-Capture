@@ -177,6 +177,7 @@ pub async fn exchange_code(
     code: &str,
     verifier: &str,
     resource: Option<&str>,
+    token_alg: Option<&str>,
 ) -> Result<TokenSet> {
     let mut params = vec![
         ("grant_type", "authorization_code"),
@@ -187,6 +188,9 @@ pub async fn exchange_code(
     ];
     if let Some(resource) = resource {
         params.push(("resource", resource));
+    }
+    if let Some(alg) = token_alg {
+        params.push(("ci_token_alg", alg));
     }
     let resp = client
         .post(&disco.token_endpoint)
@@ -215,12 +219,14 @@ async fn exchange_addressed(
     code: &str,
     verifier: &str,
     request: Option<ResourceRequest<'_>>,
+    token_alg: Option<&str>,
 ) -> Result<(TokenSet, bool)> {
     let Some(request) = request else {
-        let tokens = exchange_code(client, disco, cfg, code, verifier, None).await?;
+        let tokens = exchange_code(client, disco, cfg, code, verifier, None, token_alg).await?;
         return Ok((tokens, false));
     };
-    match exchange_code(client, disco, cfg, code, verifier, Some(request.resource)).await {
+    let addressed = Some(request.resource);
+    match exchange_code(client, disco, cfg, code, verifier, addressed, token_alg).await {
         Ok(tokens) => {
             // A Portal that ignores `resource` answers with an unaddressed token.
             let addressed = tokens
@@ -235,7 +241,7 @@ async fn exchange_addressed(
         // The Portal refuses the resource before consuming the code, so the same
         // code can finish the sign-in without it.
         Err(err) if request.optional && err.is::<ResourceRefused>() => {
-            let tokens = exchange_code(client, disco, cfg, code, verifier, None).await?;
+            let tokens = exchange_code(client, disco, cfg, code, verifier, None, token_alg).await?;
             Ok((tokens, false))
         }
         Err(err) => Err(err),
@@ -260,17 +266,24 @@ pub fn addressed_to(id_token: &str, resource: &str) -> bool {
     }
 }
 
+/// Refresh the session. `token_alg` is sent as `ci_token_alg` (see
+/// [`crate::token_alg`]): the Portal keeps nothing with the grant, so it is sent
+/// on every refresh that wants it.
 pub async fn refresh(
     client: &Client,
     disco: &Discovery,
     cfg: &OidcConfig,
     refresh_token: &str,
+    token_alg: Option<&str>,
 ) -> Result<TokenSet> {
-    let params = [
+    let mut params = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
         ("client_id", cfg.client_id.as_str()),
     ];
+    if let Some(alg) = token_alg {
+        params.push(("ci_token_alg", alg));
+    }
     let resp = client
         .post(&disco.token_endpoint)
         .header("accept", "application/json")
@@ -514,10 +527,12 @@ async fn accept_code(listener: TcpListener) -> Result<(String, Option<String>)> 
 
 /// Run the full interactive login. `open_browser` is invoked with the
 /// authorization URL (the caller opens it in the system browser). With
-/// `resource`, the id_token is asked to be addressed to that appliance.
+/// `resource`, the id_token is asked to be addressed to that appliance. With
+/// `token_alg`, the code exchange sends it as `ci_token_alg`.
 pub async fn login(
     cfg: &OidcConfig,
     resource: Option<ResourceRequest<'_>>,
+    token_alg: Option<&str>,
     open_browser: impl Fn(&str),
 ) -> Result<LoginOutcome> {
     let client = Client::builder()
@@ -551,8 +566,10 @@ pub async fn login(
         bail!("OIDC state mismatch (possible CSRF) — aborting sign-in");
     }
 
-    let (tokens, addressed) =
-        exchange_addressed(&client, &disco, &bound, &code, &verifier, resource).await?;
+    let (tokens, addressed) = exchange_addressed(
+        &client, &disco, &bound, &code, &verifier, resource, token_alg,
+    )
+    .await?;
     let claims = match tokens.id_token.as_deref() {
         Some(jwt) => decode_id_claims(jwt).unwrap_or_default(),
         None => IdClaims::default(),
@@ -809,7 +826,51 @@ mod tests {
             resource: RESOURCE,
             optional,
         };
-        login(&cfg, Some(request), mock_http::fake_browser).await
+        login(&cfg, Some(request), None, mock_http::fake_browser).await
+    }
+
+    #[tokio::test]
+    async fn ci_token_alg_is_sent_on_the_exchange_and_the_refresh_only_when_asked() {
+        let server = portal(true, false);
+        let cfg = OidcConfig {
+            issuer: format!("{}/api/auth", server.origin),
+            redirect_uri: "http://127.0.0.1:0/callback".into(),
+            ..OidcConfig::default()
+        };
+        let ml_dsa = Some(crate::token_alg::ML_DSA_65);
+        login(&cfg, None, ml_dsa, mock_http::fake_browser)
+            .await
+            .unwrap();
+        // A self-hosted Memory's addressed sign-in asks by the same rule.
+        let request = ResourceRequest {
+            resource: RESOURCE,
+            optional: false,
+        };
+        login(&cfg, Some(request), ml_dsa, mock_http::fake_browser)
+            .await
+            .unwrap();
+        login(&cfg, None, None, mock_http::fake_browser)
+            .await
+            .unwrap();
+
+        let client = Client::new();
+        let disco = discover(&client, &cfg.issuer).await.unwrap();
+        refresh(&client, &disco, &cfg, "r1", ml_dsa).await.unwrap();
+        refresh(&client, &disco, &cfg, "r2", None).await.unwrap();
+
+        let asked: Vec<bool> = token_requests(&server)
+            .iter()
+            .map(|body| body.contains("ci_token_alg=ML-DSA-65"))
+            .collect();
+        assert_eq!(asked, [true, true, false, true, false]);
+        let requests = token_requests(&server);
+        assert!(requests[1].contains("resource="), "{}", requests[1]);
+        assert!(requests[3].contains("grant_type=refresh_token"));
+        assert!(
+            requests
+                .iter()
+                .all(|body| body.matches("ci_token_alg").count() <= 1)
+        );
     }
 
     #[tokio::test]
