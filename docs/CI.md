@@ -47,8 +47,8 @@ gh workflow run ci.yml --repo companionintelligence/CI-Capture --ref main
 gh workflow run packages.yml --repo companionintelligence/CI-Capture --ref main
 ```
 
-### Still automatic
+### Releases
 
-These run without being asked - no action needed:
-
-- `release.yml` on push
+Nothing runs without being asked. A pushed tag does not start `release.yml`: its
+tag trigger is commented out. Start it by hand from the tag, as described in
+[`RELEASING.md`](RELEASING.md#2-cut-a-production-release).
