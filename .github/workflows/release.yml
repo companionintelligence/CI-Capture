@@ -306,6 +306,9 @@ jobs:
       - name: Run release test suite
         run: cargo test --locked --features rich-extractors
 
+  # Waits for the tests on purpose, although it uses nothing from them. It signs the installers and
+  # keeps them as artifacts, which anyone signed in to GitHub can download from a public repository.
+  # A signature can't easily be taken back, so only a commit that passed its tests gets one.
   build:
     name: Build - ${{ matrix.label }}
     needs: [release-metadata, preflight]

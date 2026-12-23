@@ -68,11 +68,11 @@ def holds?(condition, outputs, publish_packages)
   binding.eval(ruby)
 end
 
-# The jobs that start: those whose needs all started and whose own condition holds. In the file a job
-# comes after the ones it needs.
-def started_jobs(jobs, outputs, publish_packages)
+# The jobs that start: those whose needs all started, none of them the failed one, and whose own
+# condition holds. In the file a job comes after the ones it needs.
+def started_jobs(jobs, outputs, publish_packages, failed: nil)
   jobs.each_with_object([]) do |(name, job), started|
-    next unless Array(job['needs']).all? { |need| started.include?(need) }
+    next unless Array(job['needs']).all? { |need| need != failed && started.include?(need) }
 
     started << name if !job.key?('if') || holds?(job['if'], outputs, publish_packages)
   end
@@ -141,6 +141,11 @@ end
 preview = jobs.fetch('preview')
 check('no job waits for the previews') { jobs.values.none? { |job| Array(job['needs']).include?('preview') } }
 check('the release waits for the signed builds') { jobs.fetch('release').fetch('needs') == %w[release-metadata build] }
+check('the tests run in the preflight job') { jobs.dig('preflight', 'steps').any? { |step| step['run'].to_s.start_with?('cargo test ') } }
+check('a failed test fails the preflight job') do
+  [jobs.fetch('preflight'), *jobs.dig('preflight', 'steps')].none? { |part| part.key?('continue-on-error') }
+end
+check('nothing is signed before the tests passed') { jobs.dig('build', 'needs') == %w[release-metadata preflight] && !jobs.fetch('build').key?('if') }
 check('the build job takes the build matrix') { jobs.dig('build', 'strategy', 'matrix') == '${{ fromJSON(needs.release-metadata.outputs.matrix) }}' }
 check('the preview job takes the preview matrix') { preview.dig('strategy', 'matrix') == '${{ fromJSON(needs.release-metadata.outputs.preview_matrix) }}' }
 check('previews run outside the release environment') { !preview.key?('environment') }
@@ -205,6 +210,13 @@ check('the workflow as a whole hands out no secret and no write access') do
 end
 publishing, rehearsed = jobs.partition { |_, job| publishes?(job) }.map(&:to_h)
 check('these are the jobs that can publish') { publishing.keys == %w[release upload-r2 package-managers container] }
+%w[preflight build].each do |failed|
+  check("no job that can publish starts when #{failed} failed") do
+    outputs, = resolve_release(resolve, production.merge('DISPATCH_DRY_RUN' => 'false', 'DISPATCH_PUBLISH_PACKAGES' => 'true'))
+    (started_jobs(jobs, outputs, true) & publishing.keys) == publishing.keys &&
+      (started_jobs(jobs, outputs, true, failed: failed) & publishing.keys).empty?
+  end
+end
 publishing.each do |name, job|
   check("#{name} refuses a dry run by its own condition") do
     ['true', ''].none? do |dry_run|
