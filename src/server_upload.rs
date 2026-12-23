@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use serde::Deserialize;
 
 use crate::config::AppConfig;
@@ -51,9 +51,7 @@ pub struct TerminalParseStatus {
 pub async fn upload_files(config: &AppConfig, paths: &[PathBuf]) -> Result<Vec<UploadedFile>> {
     let credential = AuthCredential::from_config(config)?;
 
-    let client = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .build()
         .context("building upload HTTP client")?;
 
@@ -173,9 +171,7 @@ pub async fn poll_parse_status(config: &AppConfig, file_id: &str) -> Result<Term
     let credential = AuthCredential::from_config(config)?;
 
     let gql_urls = graphql_urls(&config.server.portal_url)?;
-    let client = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .build()
         .context("building poll HTTP client")?;
 

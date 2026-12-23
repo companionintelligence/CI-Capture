@@ -202,7 +202,7 @@ The Capture consumes vizier's `create_observer`, `Observation`, and `diff::creat
 - **rusqlite** (bundled) — durable local event queue
 - **globset** + **sha2** — ignore rules + content fingerprinting
 - **csv** (+ optional `html2md` / `mail-parser` / `epub`) — Markdown conversion
-- **reqwest** (rustls) — HTTPS to the portal
+- **reqwest** (rustls with aws-lc-rs) — HTTPS to the portal, with a quantum-safe key exchange where the server has one
 
 > No Tauri, no Screenpipe, no audio capture — those were earlier descriptions and no longer reflect the code.
 

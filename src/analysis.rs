@@ -34,8 +34,7 @@ pub struct VisionAnalyzer {
 impl Default for VisionAnalyzer {
     fn default() -> Self {
         Self {
-            client: Client::builder()
-                .no_proxy()
+            client: crate::http::client()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(120))
                 .build()

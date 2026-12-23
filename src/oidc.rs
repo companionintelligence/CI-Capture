@@ -535,9 +535,7 @@ pub async fn login(
     token_alg: Option<&str>,
     open_browser: impl Fn(&str),
 ) -> Result<LoginOutcome> {
-    let client = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .timeout(Duration::from_secs(30))
         .build()
         .context("building OIDC HTTP client")?;
@@ -853,7 +851,7 @@ mod tests {
             .await
             .unwrap();
 
-        let client = Client::new();
+        let client = crate::http::client().build().unwrap();
         let disco = discover(&client, &cfg.issuer).await.unwrap();
         refresh(&client, &disco, &cfg, "r1", ml_dsa).await.unwrap();
         refresh(&client, &disco, &cfg, "r2", None).await.unwrap();

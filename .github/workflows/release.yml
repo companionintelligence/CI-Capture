@@ -224,7 +224,7 @@ jobs:
           linux_arm64='{"os":"ubuntu-22.04-arm","label":"Linux (ARM64)","artifact":"linux-arm64","target":"aarch64-unknown-linux-gnu","formats":"deb,appimage","arm64":true}'
           windows_x64='{"os":"windows-latest","label":"Windows (x86_64)","artifact":"windows-x64","target":"x86_64-pc-windows-msvc","formats":"nsis"}'
           # Cross-built on the x64 runner: azure/artifact-signing-action does not support Windows ARM
-          # runners, and the x64 image has the ARM64 MSVC tools and the clang that ring needs.
+          # runners, and the x64 image has the ARM64 MSVC tools and the clang-cl that aws-lc-rs needs.
           windows_arm64='{"os":"windows-latest","label":"Windows (ARM64)","artifact":"windows-arm64","target":"aarch64-pc-windows-msvc","formats":"nsis","arm64":true}'
 
           case "$platforms" in

@@ -23,6 +23,7 @@ mod error_body;
 mod extractors;
 mod file_tracker;
 mod helper_window;
+mod http;
 mod imessage;
 mod knowledge;
 mod locale;
@@ -1869,9 +1870,7 @@ async fn register_device(config: &AppConfig, token: &str) -> Result<Uuid> {
         "app_version": env!("CARGO_PKG_VERSION"),
         "is_active": true,
     });
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .timeout(Duration::from_secs(30))
         .build()
         .context("building device-registration client")?;
@@ -1943,9 +1942,7 @@ fn applet_api_key_name() -> String {
 /// bearer when that happens.
 async fn mint_api_key(config: &AppConfig, bearer: &str) -> Result<String> {
     let name = applet_api_key_name();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .timeout(Duration::from_secs(30))
         .build()
         .context("building api-key client")?;
@@ -2179,9 +2176,7 @@ fn token_refresh_tick(
         && oidc::token_expiring(session.expires_at, Utc::now(), skew)
     {
         let refreshed = runtime.block_on(async {
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .use_rustls_tls()
+            let client = crate::http::client()
                 .timeout(Duration::from_secs(30))
                 .build()
                 .context("building refresh client")?;
@@ -2388,9 +2383,7 @@ async fn fall_back_to_ed25519(
         return None;
     }
     let refreshed = async {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .use_rustls_tls()
+        let client = crate::http::client()
             .timeout(Duration::from_secs(30))
             .build()
             .context("building refresh client")?;

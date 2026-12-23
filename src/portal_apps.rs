@@ -23,7 +23,7 @@
 
 use std::time::Duration;
 
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 
 use crate::config::{AppConfig, ServerUrlSource};
@@ -180,13 +180,7 @@ pub async fn fetch_portal_apps(portal_url: &str, access_token: &str, slug: &str)
         Err(e) => return Discovery::Error(e),
     };
 
-    let client = match Client::builder()
-        // Same reasoning as every other client in this crate: an ambient proxy
-        // must not be able to see the user's access token.
-        .no_proxy()
-        .timeout(TIMEOUT)
-        .build()
-    {
+    let client = match crate::http::client().timeout(TIMEOUT).build() {
         Ok(c) => c,
         Err(e) => return Discovery::Error(format!("building http client: {e}")),
     };

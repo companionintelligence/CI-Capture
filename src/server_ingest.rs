@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -307,12 +307,10 @@ pub async fn ingest_capture(
     // captures and window titles through a third party — and terminate TLS there
     // for a plain-http server. A capture client whose whole claim is "your data
     // reaches only your own machines" cannot let an inherited shell export
-    // override that. Every client in this crate sets `.no_proxy()` for the same
+    // override that. `crate::http` gives no client a proxy, for the same
     // reason; if proxy support is ever wanted it belongs in config as an explicit,
     // visible field.
-    let client = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .build()
         .context("building capture upload client")?;
 
@@ -685,9 +683,7 @@ async fn post_communication(
 ) -> Result<(), IngestError> {
     let credential =
         AuthCredential::from_config(config).map_err(|e| IngestError::transient(e.to_string()))?;
-    let client = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| {
@@ -793,9 +789,7 @@ pub(crate) async fn post_capture_events(
     // event problems — always transient.
     let credential =
         AuthCredential::from_config(config).map_err(|e| IngestError::transient(e.to_string()))?;
-    let client = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| IngestError::transient(format!("building event ingest client: {e}")))?;
@@ -957,9 +951,7 @@ pub async fn set_file_metadata(
         return Ok(());
     }
     let credential = AuthCredential::from_config(config)?;
-    let client = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("building file metadata client")?;

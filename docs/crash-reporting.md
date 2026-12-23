@@ -380,25 +380,12 @@ keeping the switches trivially reachable, the copy under the toggle honest about
 ## 5. The proxy-free transport
 
 The `sentry` dependency is declared with **no transport feature**, and
-`telemetry.rs` supplies its own. Two reasons, one of which is a hard build
-constraint:
-
-1. **Privacy.** Sentry's bundled transport builds its own `reqwest` client with
-   no `.no_proxy()`. An ambient `HTTPS_PROXY` would then be able to see crash
-   payloads — the precise defect class that the crate-wide proxy rule exists to
-   prevent. `ProxyFreeTransport` reuses the same proxy-free construction as
-   every other client in this crate.
-2. **It does not build on Windows.** The transport feature pulls a *second*
-   `reqwest` (0.13) whose rustls enables the `aws-lc-rs` provider, which fails
-   to build on Windows MSVC. This crate pins rustls + **ring** everywhere for
-   that reason.
-
-Both are load-bearing, and the second is easy to trip over while "just fixing" a
-compile error. The invariant to check after any dependency change:
-
-```bash
-cargo tree -i aws-lc-sys   # must report: did not match any packages
-```
+`telemetry.rs` supplies its own, for privacy. Sentry's bundled transport builds
+its own `reqwest` client with no `.no_proxy()`. An ambient `HTTPS_PROXY` would
+then be able to see crash payloads — the precise defect class that the crate-wide
+proxy rule exists to prevent. It would also pull a second `reqwest` (0.13).
+`ProxyFreeTransport` takes its client from `src/http.rs`, like every other
+connection in this crate; the test `every_client_comes_from_here` holds that.
 
 The transport itself is deliberately dumb: serialize the envelope, `POST` it
 with the DSN's auth header, and on any failure — non-2xx or a transport error —
