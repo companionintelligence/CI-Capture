@@ -144,9 +144,7 @@ impl BlueBubblesClient {
         // No proxy / no redirect, matching every other client in this crate —
         // a capture client whose whole claim is "your data reaches only your
         // own machines" cannot let an inherited shell proxy override that.
-        let http = Client::builder()
-            .no_proxy()
-            .use_rustls_tls()
+        let http = crate::http::client()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .context("building BlueBubbles client")?;

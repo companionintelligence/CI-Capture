@@ -13,7 +13,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use reqwest::Client;
 
 use crate::config::{AppConfig, ConfigManager};
 use crate::server_common::{
@@ -175,9 +174,7 @@ async fn report(config: &AppConfig) -> Result<()> {
 
     println!("\nLive probe");
     println!("----------");
-    let client = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let client = crate::http::client()
         // Hub edge-SSO 302s to a Hub login HTML page; following that looks like
         // HTTP 200 success. Stay on the Memory origin.
         .redirect(reqwest::redirect::Policy::none())

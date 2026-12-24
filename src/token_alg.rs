@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use reqwest::{Client, redirect};
+use reqwest::redirect;
 
 use crate::config::AppConfig;
 use crate::server_common;
@@ -100,9 +100,7 @@ pub async fn memory_lists_ml_dsa(memory_url: &str, timeout: Duration) -> bool {
     else {
         return false;
     };
-    let Ok(client) = Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    let Ok(client) = crate::http::client()
         .redirect(redirect::Policy::none())
         .timeout(timeout)
         .build()

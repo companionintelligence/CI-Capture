@@ -519,12 +519,11 @@ fix README/upload script. Add `actions/attest-build-provenance` or delete the
 claim; guard `upload-r2` on secret presence; fix asset names, image name,
 Dockerfile labels/license, dead links. Add `packaging/macos/entitlements.plist`
 and sign dev builds with the Developer ID cert so TCC grants survive alpha
-upgrades. Replace the private `__rustls-ring` reqwest feature with the public
-`rustls` feature + ring provider.
+upgrades.
 
 **Evidence.** `.github/workflows/release.yml:142-183,214-228,318-320,374-451,498-500,545-557,559-602,671-698`;
 `.github/workflows/ci.yml:22-51`; `.github/workflows/packages.yml:55-64`;
-`Cargo.toml` (no `[workspace]`; `:21-23` `__rustls-ring`);
+`Cargo.toml` (no `[workspace]`);
 `docs/test-plan.md:98,107-113,400-401`; `docs/RELEASING.md:29-34,129`;
 `docs/DESKTOP-RELEASE-SECRETS.md:66,90,126,134`; `README.md:82-105,209`;
 `Dockerfile:6-11,49-52`; `gh release view v0.2.0-alpha.7` assets;
@@ -734,9 +733,8 @@ scaffold exists.
    (`docs/screenpipe-comparison.md` §4.1, marked Adopt #1) wanted now that
    idle/focus signals will exist on all OSes after P1/P4/P5, and does it
    change the 300 s interval contract with CI-Server?
-10. Are the `legacy-minio` / aws-sdk features still needed? They are the
-    reason for the private `__rustls-ring` reqwest feature and are never built
-    in CI; deleting them simplifies the Windows MSVC story.
+10. Are the `legacy-minio` / aws-sdk features still needed? They are
+    never built in CI.
 11. Flatpak/Snap: confirm "no Flatpak" as a deliberate non-goal (every Linux
     source in P5/P12 needs session/system-bus and Wayland socket holes that
     defeat the sandbox), so it can be documented alongside the existing

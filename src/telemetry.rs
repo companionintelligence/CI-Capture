@@ -1413,9 +1413,9 @@ struct ProxyFreeFactory;
 
 impl TransportFactory for ProxyFreeFactory {
     fn create_transport(&self, options: &ClientOptions) -> Arc<dyn Transport> {
-        let client = reqwest::blocking::Client::builder()
-            // Invariant 1 — an inherited HTTPS_PROXY must not see crash payloads.
-            .no_proxy()
+        // Invariant 1 — an inherited HTTPS_PROXY must not see crash payloads, and
+        // the crate's own client never uses one.
+        let client = crate::http::blocking_client()
             .timeout(TIMEOUT)
             .build()
             .expect("building a proxy-free blocking client cannot fail");

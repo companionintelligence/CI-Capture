@@ -15,8 +15,7 @@ use crate::server_common::{AuthCredential, friendly_error, graphql_urls, server_
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn client() -> Result<Client, String> {
-    Client::builder()
-        .no_proxy()
+    crate::http::client()
         // Never follow redirects off the Memory host — Hub edge-SSO 302s to a
         // Hub login HTML page that would otherwise look like HTTP 200 success.
         .redirect(redirect::Policy::none())

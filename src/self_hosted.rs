@@ -158,9 +158,7 @@ impl std::error::Error for MintError {}
 
 /// The client for requests that carry a token or key to a self-hosted Memory.
 fn client() -> reqwest::Result<Client> {
-    Client::builder()
-        .no_proxy()
-        .use_rustls_tls()
+    crate::http::client()
         // The credential goes to this address only: a redirect (a login wall in
         // front of the Memory, say) is reported, never followed.
         .redirect(redirect::Policy::none())
