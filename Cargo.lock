@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "companion-capture"
-version = "0.2.0-alpha.12"
+version = "0.2.0-alpha.13"
 dependencies = [
  "anyhow",
  "auto-launch",
